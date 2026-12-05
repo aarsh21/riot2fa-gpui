@@ -5252,7 +5252,7 @@ dependencies = [
 
 [[package]]
 name = "riot2fa"
-version = "2.1.7"
+version = "2.1.8"
 dependencies = [
  "base64 0.22.1",
  "chromiumoxide",

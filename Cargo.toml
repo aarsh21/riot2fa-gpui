@@ -1,6 +1,6 @@
 [package]
 name = "riot2fa"
-version = "2.1.7"
+version = "2.1.8"
 edition = "2021"
 description = "Riot 2FA — a desktop TOTP authenticator for Riot Games accounts, rewritten in Rust + GPUI"
 license = "MIT"

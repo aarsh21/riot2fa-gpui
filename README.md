@@ -51,6 +51,11 @@ needs a real Riot account.
   closing the window quits. Everything else (background push listening while the window is open,
   single instance, auto-update) works.
 
+## Download
+
+Prebuilt **Windows** binaries are on the [Releases](https://github.com/aarsh21/riot2fa-gpui/releases)
+page (`riot2fa-windows-x86_64.exe`, built on CI). Linux and macOS: build from source below.
+
 ## Build
 
 ```sh

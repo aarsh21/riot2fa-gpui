@@ -1,0 +1,77 @@
+name: Release
+
+# Build the Windows binary on a Windows runner (it can't be cross-compiled from
+# Linux) and attach it to the GitHub release for the pushed tag.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  windows:
+    name: Windows release build
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      # Same native-build tools as CI: NASM for vendored OpenSSL / aws-lc-rs,
+      # protoc for fcm-push-listener's prost-build. The runner ships Perl,
+      # CMake, and MSVC.
+      - name: Install NASM
+        uses: ilammy/setup-nasm@v1
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      # The Firebase push key is baked in from a repo secret so the released
+      # .exe has working push approval out of the box (the same public key the
+      # Riot Mobile APK and the original app ship). Absent, the build still
+      # succeeds and only push approval is inert.
+      - name: Build (release)
+        env:
+          RIOT2FA_FCM_API_KEY: ${{ secrets.RIOT2FA_FCM_API_KEY }}
+        run: cargo build --release --locked
+
+      - name: Name the binary
+        run: Copy-Item target/release/riot2fa.exe riot2fa-windows-x86_64.exe
+
+      - name: Publish to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: riot2fa-windows-x86_64.exe
+          fail_on_unmatched_files: true
+          body: |
+            Windows build of the Rust + GPUI Riot multi-account 2FA app.
+
+            ## Download
+
+            `riot2fa-windows-x86_64.exe` — standalone Windows x86_64 build. No
+            runtime dependencies: OpenSSL is statically linked. Download and run
+            it; Windows SmartScreen may warn because the binary is unsigned.
+
+            ## What's in this build
+
+            - Live Riot Mobile 2FA codes, hover to reveal, click to copy.
+            - Add an account manually, by `RIOT2FA1-` share code, or by signing
+              in to Riot in a browser (real Chromium over CDP with
+              Patchright-style stealth).
+            - Push login approval over FCM and QR-code sign-in.
+            - Auto-update, single-instance focus, Python-app-compatible storage.
+
+            Built on `windows-latest` by the release workflow. Linux users:
+            `cargo build --release` (see the README).
