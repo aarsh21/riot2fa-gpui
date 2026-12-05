@@ -61,6 +61,14 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", tag = "v1.31.0"
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 gpui_platform = { git = "https://github.com/zed-industries/zed", tag = "v1.31.0" }
 
+# fcm-push-listener pulls in `ece` (web-push payload decryption), which needs
+# OpenSSL and has no pure-Rust backend. Windows has no system OpenSSL, so build
+# it from source and statically link it — this also makes the shipped .exe
+# self-contained (no libssl DLLs to ship alongside it). The vendored build needs
+# Perl and NASM; the CI workflow installs NASM (Windows runners ship Perl).
+[target.'cfg(target_os = "windows")'.dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
+
 [dev-dependencies]
 qrcode = { version = "0.14", default-features = false }
 

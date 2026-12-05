@@ -21,6 +21,11 @@ jobs:
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
+      # Vendored OpenSSL (pulled in by fcm-push-listener -> ece) builds from
+      # source and needs NASM; Windows runners already provide Perl.
+      - name: Install NASM
+        uses: ilammy/setup-nasm@v1
+
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
