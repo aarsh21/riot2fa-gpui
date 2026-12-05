@@ -21,10 +21,17 @@ jobs:
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
-      # Vendored OpenSSL (pulled in by fcm-push-listener -> ece) builds from
-      # source and needs NASM; Windows runners already provide Perl.
+      # Vendored OpenSSL (fcm-push-listener -> ece) and aws-lc-rs (rustls)
+      # build native code: OpenSSL/aws-lc need NASM; the runner already ships
+      # Perl, CMake, and MSVC.
       - name: Install NASM
         uses: ilammy/setup-nasm@v1
+
+      # fcm-push-listener compiles protobufs with prost-build, which needs protoc.
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
