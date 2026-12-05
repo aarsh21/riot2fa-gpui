@@ -11,9 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 gpui = { git = "https://github.com/zed-industries/zed", tag = "v1.31.0" }
-# Zed's workspace disables gpui_linux's default features, so without these the
-# Linux build silently runs headless (no window ever paints).
-gpui_platform = { git = "https://github.com/zed-industries/zed", tag = "v1.31.0", features = ["wayland", "x11"] }
 
 unicode-segmentation = "1"
 serde = { version = "1", features = ["derive"] }
@@ -51,6 +48,18 @@ futures = "0.3"
 xcap = "0.9"
 image = { version = "0.25", default-features = false, features = ["png"] }
 rqrr = "0.9"
+
+# gpui_platform selects the window backend per OS: gpui_windows on Windows,
+# gpui_macos on macOS, gpui_linux on Linux. On Linux it needs the wayland/x11
+# features — Zed's workspace disables gpui_linux's defaults, so without them the
+# Linux build silently runs headless (no window ever paints). Those features map
+# to gpui_linux and must not be set on Windows/macOS, so the dependency is split
+# by target.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { git = "https://github.com/zed-industries/zed", tag = "v1.31.0", features = ["wayland", "x11"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gpui_platform = { git = "https://github.com/zed-industries/zed", tag = "v1.31.0" }
 
 [dev-dependencies]
 qrcode = { version = "0.14", default-features = false }
