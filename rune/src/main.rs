@@ -3,6 +3,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod totp;
+mod tray;
 mod ui;
 mod vault;
 
@@ -51,9 +52,12 @@ fn main() {
     if !headless && !rune::single_instance(APP_ID) {
         return;
     }
-    App::new(app_spec(headless))
-        .color_scheme(ColorScheme::Dark)
-        .run();
+    let app = App::new(app_spec(headless)).color_scheme(ColorScheme::Dark);
+    if headless {
+        app.run();
+    } else {
+        tray::attach(app).run();
+    }
 }
 
 #[cfg(test)]
