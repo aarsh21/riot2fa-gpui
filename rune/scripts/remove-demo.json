@@ -1,0 +1,5 @@
+[
+  { "t": 0.15, "type": "tap", "key": "account-menu-0" },
+  { "t": 0.45, "type": "tap", "key": "row-action-remove" },
+  { "t": 0.95, "type": "tap", "key": "remove-submit" }
+]
