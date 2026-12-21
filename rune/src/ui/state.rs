@@ -1,7 +1,6 @@
-
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rune::{CopyError, Key, KeyEvent, SecretCopy, SecretState, TextEdit, Tx};
+use rune::{CopyError, Key, KeyEvent, Latest, SecretCopy, SecretState, TextEdit, Tx, Waker};
 
 use crate::totp;
 use crate::vault::{self, Account};
@@ -59,6 +58,20 @@ pub enum ToastKind {
     Error,
 }
 
+enum StorageOutcome {
+    Load(Result<Vec<Account>, String>),
+    Save {
+        next: Vec<Account>,
+        result: Result<(), String>,
+    },
+}
+
+enum PendingSave {
+    AddManual(String),
+    Import(String),
+    Remove(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Toast {
     pub kind: ToastKind,
@@ -106,6 +119,10 @@ pub struct State {
     pub accounts: Vec<Account>,
     pub load_error: Option<String>,
     in_memory: bool,
+    storage: Latest<StorageOutcome>,
+    storage_loading: bool,
+    load_retry: bool,
+    pending_save: Option<PendingSave>,
     pub tab: Tab,
     pub modal: Option<Modal>,
     pub menu_open: Option<usize>,
@@ -134,10 +151,7 @@ pub struct State {
 impl State {
     pub fn load() -> Self {
         let mut state = Self::fresh();
-        match vault::load() {
-            Ok(accounts) => state.accept_loaded(accounts),
-            Err(err) => state.load_error = Some(err),
-        }
+        state.start_load(false);
         state
     }
 
@@ -146,6 +160,10 @@ impl State {
             accounts: Vec::new(),
             load_error: None,
             in_memory: false,
+            storage: Latest::default(),
+            storage_loading: false,
+            load_retry: false,
+            pending_save: None,
             tab: Tab::Accounts,
             modal: None,
             menu_open: None,
@@ -177,8 +195,22 @@ impl State {
         self.copy_feedback = None;
     }
 
+    fn start_load(&mut self, retry: bool) {
+        self.storage_loading = true;
+        self.load_retry = retry;
+        if !retry {
+            self.load_error = None;
+        }
+        self.storage
+            .request((), |_| StorageOutcome::Load(vault::load()));
+    }
+
     pub fn storage_ready(&self) -> bool {
-        self.load_error.is_none()
+        !self.storage_loading && self.load_error.is_none()
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.storage_loading
     }
 
     pub fn retry_load(&mut self) {
@@ -191,29 +223,10 @@ impl State {
             }
             return;
         }
-        match vault::load() {
-            Ok(accounts) => {
-                let count = accounts.len();
-                self.accept_loaded(accounts);
-                let message = match count {
-                    0 => "Vault loaded — no accounts saved yet".to_string(),
-                    1 => "Loaded 1 account".to_string(),
-                    n => format!("Loaded {n} accounts"),
-                };
-                self.show_toast(ToastKind::Success, message);
-            }
-            Err(err) => {
-                self.accounts.clear();
-                self.revealed.clear();
-                self.menu_open = None;
-                self.copy_feedback = None;
-                self.load_error = Some(err);
-                self.show_toast(
-                    ToastKind::Error,
-                    "Still couldn't load your accounts. Nothing was changed.",
-                );
-            }
+        if self.storage_loading || self.pending_save.is_some() {
+            return;
         }
+        self.start_load(true);
     }
 
     pub fn show_toast(&mut self, kind: ToastKind, text: impl Into<String>) {
@@ -230,21 +243,121 @@ impl State {
             .is_some_and(|feedback| feedback.seed == seed && self.clock.wall_ms < feedback.until_ms)
     }
 
-    fn commit_accounts(&mut self, next: Vec<Account>) -> Result<(), String> {
+    fn queue_save(&mut self, next: Vec<Account>, pending: PendingSave) -> Result<(), String> {
         if let Some(err) = &self.load_error {
             return Err(format!(
                 "the saved accounts couldn't be loaded ({})",
                 err.trim().trim_end_matches('.')
             ));
         }
-        if !self.in_memory {
-            vault::save(&next)?;
+        if self.in_memory {
+            self.accounts = next;
+            self.revealed = vec![false; self.accounts.len()];
+            self.copy_feedback = None;
+            self.menu_open = None;
+            self.complete_save(pending);
+            return Ok(());
         }
-        self.accounts = next;
-        self.revealed = vec![false; self.accounts.len()];
-        self.copy_feedback = None;
-        self.menu_open = None;
+        self.pending_save = Some(pending);
+        self.storage.request((), move |_| {
+            let result = vault::save(&next);
+            StorageOutcome::Save { next, result }
+        });
         Ok(())
+    }
+
+    fn complete_save(&mut self, pending: PendingSave) {
+        self.close_modal();
+        let message = match pending {
+            PendingSave::AddManual(name) => format!("Added {name}"),
+            PendingSave::Import(name) => format!("Imported {name}"),
+            PendingSave::Remove(name) => format!("Removed {name}"),
+        };
+        self.show_toast(ToastKind::Success, message);
+    }
+
+    fn fail_save(&mut self, pending: &PendingSave, err: &str) {
+        let message = save_failure(err);
+        match pending {
+            PendingSave::AddManual(_) => {
+                if matches!(self.modal, Some(Modal::AddManual)) {
+                    self.manual_save_error = Some(message);
+                } else {
+                    self.show_toast(ToastKind::Error, message);
+                }
+            }
+            PendingSave::Import(_) => {
+                if matches!(self.modal, Some(Modal::Import)) {
+                    self.import_save_error = Some(message);
+                } else {
+                    self.show_toast(ToastKind::Error, message);
+                }
+            }
+            PendingSave::Remove(_) => match &mut self.modal {
+                Some(Modal::ConfirmRemove { error, .. }) => *error = Some(message),
+                _ => self.show_toast(ToastKind::Error, message),
+            },
+        }
+    }
+
+    fn finish_load(&mut self, result: Result<Vec<Account>, String>) {
+        let retry = self.load_retry;
+        self.load_retry = false;
+        self.storage_loading = false;
+        match result {
+            Ok(accounts) => {
+                let count = accounts.len();
+                self.accept_loaded(accounts);
+                if retry {
+                    let message = match count {
+                        0 => "Vault loaded — no accounts saved yet".to_string(),
+                        1 => "Loaded 1 account".to_string(),
+                        n => format!("Loaded {n} accounts"),
+                    };
+                    self.show_toast(ToastKind::Success, message);
+                }
+            }
+            Err(err) => {
+                self.accounts.clear();
+                self.revealed.clear();
+                self.menu_open = None;
+                self.copy_feedback = None;
+                self.load_error = Some(err);
+                if retry {
+                    self.show_toast(
+                        ToastKind::Error,
+                        "Still couldn't load your accounts. Nothing was changed.",
+                    );
+                }
+            }
+        }
+    }
+
+    fn finish_save(&mut self, next: Vec<Account>, result: Result<(), String>) {
+        let Some(pending) = self.pending_save.take() else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                self.accounts = next;
+                self.revealed = vec![false; self.accounts.len()];
+                self.copy_feedback = None;
+                self.menu_open = None;
+                self.complete_save(pending);
+            }
+            Err(err) => self.fail_save(&pending, &err),
+        }
+    }
+
+    fn resolve_storage(&mut self) -> bool {
+        let Some(outcome) = self.storage.take() else {
+            return false;
+        };
+        match outcome {
+            StorageOutcome::Load(result) => self.finish_load(result),
+            StorageOutcome::Save { next, result } => self.finish_save(next, result),
+        }
+        true
     }
 
     pub fn pick_tab(&mut self, index: usize) {
@@ -314,10 +427,12 @@ impl State {
 
     pub fn open_manual(&mut self) {
         if !self.storage_ready() {
-            self.show_toast(
-                ToastKind::Error,
-                "Accounts couldn't be loaded, so adding is disabled to protect the saved file.",
-            );
+            let message = if self.is_loading() {
+                "Accounts are still loading. Try again in a moment."
+            } else {
+                "Accounts couldn't be loaded, so adding is disabled to protect the saved file."
+            };
+            self.show_toast(ToastKind::Error, message);
             return;
         }
         self.menu_open = None;
@@ -332,10 +447,12 @@ impl State {
 
     pub fn open_import(&mut self) {
         if !self.storage_ready() {
-            self.show_toast(
-                ToastKind::Error,
-                "Accounts couldn't be loaded, so importing is disabled to protect the saved file.",
-            );
+            let message = if self.is_loading() {
+                "Accounts are still loading. Try again in a moment."
+            } else {
+                "Accounts couldn't be loaded, so importing is disabled to protect the saved file."
+            };
+            self.show_toast(ToastKind::Error, message);
             return;
         }
         self.menu_open = None;
@@ -349,6 +466,9 @@ impl State {
     }
 
     pub fn close_modal(&mut self) {
+        if self.pending_save.is_some() {
+            return;
+        }
         self.modal = None;
         self.manual_name = TextEdit::default();
         self.manual_secret = TextEdit::default();
@@ -374,7 +494,7 @@ impl State {
     }
 
     pub fn submit_manual(&mut self) {
-        if !matches!(self.modal, Some(Modal::AddManual)) {
+        if !matches!(self.modal, Some(Modal::AddManual)) || self.pending_save.is_some() {
             return;
         }
         let name = self.manual_name.text.trim().to_string();
@@ -404,17 +524,13 @@ impl State {
         let added = account.name.clone();
         let mut next = self.accounts.clone();
         next.push(account);
-        match self.commit_accounts(next) {
-            Ok(()) => {
-                self.close_modal();
-                self.show_toast(ToastKind::Success, format!("Added {added}"));
-            }
-            Err(err) => self.manual_save_error = Some(save_failure(&err)),
+        if let Err(err) = self.queue_save(next, PendingSave::AddManual(added)) {
+            self.manual_save_error = Some(save_failure(&err));
         }
     }
 
     pub fn submit_import(&mut self) {
-        if !matches!(self.modal, Some(Modal::Import)) {
+        if !matches!(self.modal, Some(Modal::Import)) || self.pending_save.is_some() {
             return;
         }
         let text = self.import_code.text.clone();
@@ -433,12 +549,8 @@ impl State {
         let imported = account.name.clone();
         let mut next = self.accounts.clone();
         next.push(account);
-        match self.commit_accounts(next) {
-            Ok(()) => {
-                self.close_modal();
-                self.show_toast(ToastKind::Success, format!("Imported {imported}"));
-            }
-            Err(err) => self.import_save_error = Some(save_failure(&err)),
+        if let Err(err) = self.queue_save(next, PendingSave::Import(imported)) {
+            self.import_save_error = Some(save_failure(&err));
         }
     }
 
@@ -485,8 +597,7 @@ impl State {
                 });
                 self.show_toast(ToastKind::Success, format!("Copied code for {name}"));
             }
-            Err(CopyError::Superseded) => {
-            }
+            Err(CopyError::Superseded) => {}
             Err(_) => {
                 self.copy_feedback = None;
                 self.show_toast(ToastKind::Error, "Couldn't copy the code. Try again.");
@@ -667,6 +778,9 @@ impl State {
     }
 
     pub fn confirm_remove(&mut self) {
+        if self.pending_save.is_some() {
+            return;
+        }
         let Some(Modal::ConfirmRemove { index, .. }) = self.modal.clone() else {
             return;
         };
@@ -674,17 +788,12 @@ impl State {
             self.close_modal();
             return;
         };
+        let removed = account.name;
         let mut next = self.accounts.clone();
         next.remove(index);
-        match self.commit_accounts(next) {
-            Ok(()) => {
-                self.close_modal();
-                self.show_toast(ToastKind::Success, format!("Removed {}", account.name));
-            }
-            Err(err) => {
-                if let Some(Modal::ConfirmRemove { error, .. }) = &mut self.modal {
-                    *error = Some(save_failure(&err));
-                }
+        if let Err(err) = self.queue_save(next, PendingSave::Remove(removed)) {
+            if let Some(Modal::ConfirmRemove { error, .. }) = &mut self.modal {
+                *error = Some(save_failure(&err));
             }
         }
     }
@@ -780,12 +889,17 @@ fn secret_copy_error(context: &str, reason: &str) -> String {
     }
 }
 
+pub fn setup(state: &mut State, waker: Waker) {
+    state.storage.set_waker(waker);
+}
+
 pub fn poll(state: &mut State, _clock: f64, tx: &mut Tx) -> bool {
+    let storage_changed = state.resolve_storage();
     let transient_expired = state.refresh_clock_and_expire();
     let copy_changed = state.resolve_pending_secret_copy();
     #[cfg(test)]
     if state.clock_frozen {
-        return copy_changed;
+        return storage_changed || copy_changed;
     }
     let countdown = state.shows_countdown();
     if countdown {
@@ -795,7 +909,7 @@ pub fn poll(state: &mut State, _clock: f64, tx: &mut Tx) -> bool {
         if let Some(wait) = state.next_transient_wait() {
             tx.wake_after(wait);
         }
-        transient_expired || copy_changed
+        storage_changed || transient_expired || copy_changed
     }
 }
 

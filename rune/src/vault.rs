@@ -1,9 +1,13 @@
-
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::OnceLock;
 
+use aes_gcm::aead::rand_core::RngCore;
+use aes_gcm::aead::{Aead, Nonce, OsRng, Payload};
+use aes_gcm::{Aes256Gcm, KeyInit};
 use base64::alphabet::URL_SAFE;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::Engine;
@@ -11,6 +15,7 @@ use data_encoding::BASE32;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use rune::credentials::{CredentialError, Credentials};
 use serde::de::{Error as DeError, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -21,6 +26,15 @@ use crate::totp;
 const APP_DIR: &str = "Riot2FA-Rune";
 const ACCOUNTS_FILE: &str = "accounts.json";
 const SHARE_PREFIX: &str = "RIOT2FA1-";
+const CREDENTIAL_SERVICE: &str = "com.riot2fa.rune.vault";
+const CREDENTIAL_ACCOUNT: &str = "vault-key-v1";
+const KEY_LEN: usize = 32;
+const NONCE_LEN: usize = 12;
+const TAG_LEN: usize = 16;
+const VAULT_FORMAT: &str = "riot2fa-rune-vault";
+const VAULT_VERSION: u32 = 1;
+const VAULT_ALGORITHM: &str = "aes-256-gcm";
+const VAULT_AAD: &[u8] = b"riot2fa-rune-vault:v1:aes-256-gcm";
 
 const MAX_SHARE_TEXT_BYTES: usize = 64 * 1024;
 const MAX_SHARE_JSON_BYTES: usize = 16 * 1024;
@@ -98,14 +112,62 @@ fn accounts_path() -> Result<PathBuf, String> {
     Ok(accounts_path_in(&config_dir))
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncryptedVault {
+    format: String,
+    version: u32,
+    algorithm: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+#[cfg(not(test))]
+fn credentials() -> Result<Credentials, String> {
+    if std::env::var_os(rune::credentials::MEMORY_ENV).as_deref()
+        == Some(std::ffi::OsStr::new("memory"))
+    {
+        return Err(
+            "RUNE_CREDENTIALS=memory uses an ephemeral credential store; the vault encryption key must be saved persistently."
+                .to_string(),
+        );
+    }
+    let credentials = Credentials::system();
+    if !credentials.is_persistent() {
+        return Err(
+            "The credential store is not persistent; refusing to use an ephemeral vault encryption key."
+                .to_string(),
+        );
+    }
+    Ok(credentials)
+}
+
+#[cfg(test)]
+fn credentials() -> Result<Credentials, String> {
+    Ok(test_credentials().clone())
+}
+
+#[cfg(test)]
+fn test_credentials() -> &'static Credentials {
+    static TEST_CREDENTIALS: OnceLock<Credentials> = OnceLock::new();
+    TEST_CREDENTIALS.get_or_init(Credentials::memory)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_test_credentials() {
+    let _ = test_credentials().delete(CREDENTIAL_SERVICE);
+}
+
 pub fn load() -> Result<Vec<Account>, String> {
     let path = accounts_path()?;
-    load_from_path(&path)
+    let credentials = credentials()?;
+    load_from_path(&path, &credentials)
 }
 
 pub fn save(accounts: &[Account]) -> Result<(), String> {
     let path = accounts_path()?;
-    save_to_path(&path, accounts)
+    let credentials = credentials()?;
+    save_to_path(&path, accounts, &credentials)
 }
 
 pub fn manual(name: &str, secret: &str, existing: &[Account]) -> Result<Account, String> {
@@ -346,27 +408,142 @@ fn validate_accounts(accounts: &[Account]) -> Result<(), String> {
     Ok(())
 }
 
-fn load_from_path(path: &Path) -> Result<Vec<Account>, String> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(format!("Could not read {}: {err}", path.display())),
-    };
-    let accounts: Vec<Account> = serde_json::from_str(&text).map_err(|err| {
+fn credential_error(err: CredentialError) -> String {
+    match err {
+        CredentialError::Denied => {
+            "the credential store is locked or access was denied".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    let mut bytes = [0u8; N];
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|_| "could not generate secure random bytes".to_string())?;
+    Ok(bytes)
+}
+
+fn read_key(credentials: &Credentials) -> Result<Option<[u8; KEY_LEN]>, String> {
+    let Some(credential) = credentials.read(CREDENTIAL_SERVICE).map_err(|err| {
         format!(
-            "Could not parse {}: invalid data at line {}, column {}",
-            path.display(),
-            err.line(),
-            err.column()
+            "could not read the vault encryption key: {}",
+            credential_error(err)
+        )
+    })?
+    else {
+        return Ok(None);
+    };
+    let secret = credential.secret();
+    if secret.len() != KEY_LEN {
+        return Err("the vault encryption key in the credential store is invalid".to_string());
+    }
+    let mut key = [0u8; KEY_LEN];
+    key.copy_from_slice(secret);
+    Ok(Some(key))
+}
+
+fn write_key(credentials: &Credentials, key: &[u8; KEY_LEN]) -> Result<(), String> {
+    credentials
+        .write(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT, key)
+        .map_err(|err| {
+            format!(
+                "could not store the vault encryption key: {}",
+                credential_error(err)
+            )
+        })
+}
+
+fn encrypt_accounts(
+    accounts: &[Account],
+    key: &[u8; KEY_LEN],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let nonce: [u8; NONCE_LEN] = random_bytes()?;
+    let mut plaintext =
+        serde_json::to_vec(accounts).map_err(|_| "could not encode accounts".to_string())?;
+    let cipher = match Aes256Gcm::new_from_slice(key) {
+        Ok(cipher) => cipher,
+        Err(_) => {
+            plaintext.fill(0);
+            return Err("the vault encryption key is invalid".to_string());
+        }
+    };
+    let result = cipher.encrypt(
+        Nonce::<Aes256Gcm>::from_slice(&nonce),
+        Payload {
+            msg: &plaintext,
+            aad: VAULT_AAD,
+        },
+    );
+    plaintext.fill(0);
+    let ciphertext = result.map_err(|_| "could not encrypt accounts".to_string())?;
+    Ok((nonce.to_vec(), ciphertext))
+}
+
+fn decrypt_accounts(
+    vault: &EncryptedVault,
+    key: &[u8; KEY_LEN],
+    path: &Path,
+) -> Result<Vec<Account>, String> {
+    let corrupt = || {
+        format!(
+            "Could not open {}: the vault file is corrupted or was tampered with.",
+            path.display()
+        )
+    };
+    let nonce = B64.decode(&vault.nonce).map_err(|_| corrupt())?;
+    if nonce.len() != NONCE_LEN {
+        return Err(corrupt());
+    }
+    let ciphertext = B64.decode(&vault.ciphertext).map_err(|_| corrupt())?;
+    if ciphertext.len() < TAG_LEN {
+        return Err(corrupt());
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| {
+        format!(
+            "Could not open {}: the vault encryption key in the credential store is invalid.",
+            path.display()
         )
     })?;
+    let mut plaintext = cipher
+        .decrypt(
+            Nonce::<Aes256Gcm>::from_slice(&nonce),
+            Payload {
+                msg: &ciphertext,
+                aad: VAULT_AAD,
+            },
+        )
+        .map_err(|_| {
+            format!(
+                "Could not decrypt {}: the vault file was tampered with or the encryption key is wrong.",
+                path.display()
+            )
+        })?;
+    let parsed = serde_json::from_slice::<Vec<Account>>(&plaintext);
+    plaintext.fill(0);
+    let accounts = parsed.map_err(|_| corrupt())?;
     validate_accounts(&accounts)
         .map_err(|err| format!("Invalid accounts in {}: {err}", path.display()))?;
     Ok(accounts)
 }
 
-fn save_to_path(path: &Path, accounts: &[Account]) -> Result<(), String> {
-    validate_accounts(accounts).map_err(|err| format!("Invalid accounts: {err}"))?;
+fn write_encrypted(path: &Path, accounts: &[Account], key: &[u8; KEY_LEN]) -> Result<(), String> {
+    let (nonce, ciphertext) = encrypt_accounts(accounts, key)?;
+    let vault = EncryptedVault {
+        format: VAULT_FORMAT.to_string(),
+        version: VAULT_VERSION,
+        algorithm: VAULT_ALGORITHM.to_string(),
+        nonce: B64.encode(nonce),
+        ciphertext: B64.encode(ciphertext),
+    };
+    let mut data =
+        serde_json::to_vec_pretty(&vault).map_err(|_| "could not encode the vault".to_string())?;
+    data.push(b'\n');
+    write_atomic(path, &data)
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -383,11 +560,6 @@ fn save_to_path(path: &Path, accounts: &[Account]) -> Result<(), String> {
             )
         })?;
     }
-
-    let mut data = serde_json::to_vec_pretty(accounts)
-        .map_err(|_| "Could not encode accounts.".to_string())?;
-    data.push(b'\n');
-
     let mut temp = NamedTempFile::new_in(parent)
         .map_err(|err| format!("Could not create a temporary accounts file: {err}"))?;
     #[cfg(unix)]
@@ -397,7 +569,7 @@ fn save_to_path(path: &Path, accounts: &[Account]) -> Result<(), String> {
             .set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|err| format!("Could not secure the temporary accounts file: {err}"))?;
     }
-    temp.write_all(&data)
+    temp.write_all(data)
         .map_err(|err| format!("Could not write accounts: {err}"))?;
     temp.as_file()
         .sync_all()
@@ -405,6 +577,119 @@ fn save_to_path(path: &Path, accounts: &[Account]) -> Result<(), String> {
     temp.persist(path)
         .map_err(|err| format!("Could not save {}: {}", path.display(), err.error))?;
     Ok(())
+}
+
+fn migrate_plaintext(
+    path: &Path,
+    accounts: &[Account],
+    credentials: &Credentials,
+) -> Result<(), String> {
+    let fail = |detail: &str| {
+        format!(
+            "Could not secure existing accounts in {}: {detail}. The original file was left unchanged.",
+            path.display()
+        )
+    };
+    let mut key = match read_key(credentials).map_err(|err| fail(&err))? {
+        Some(key) => key,
+        None => {
+            let mut key: [u8; KEY_LEN] = random_bytes().map_err(|err| fail(&err))?;
+            if let Err(err) = write_key(credentials, &key) {
+                key.fill(0);
+                return Err(fail(&err));
+            }
+            key
+        }
+    };
+    let result = write_encrypted(path, accounts, &key);
+    key.fill(0);
+    result.map_err(|err| fail(err.trim_end_matches('.')))
+}
+
+fn load_from_path(path: &Path, credentials: &Credentials) -> Result<Vec<Account>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("Could not read {}: {err}", path.display())),
+    };
+    if text.trim_start().starts_with('{') {
+        let vault: EncryptedVault = serde_json::from_str(&text)
+            .map_err(|_| format!("Could not parse {}: invalid vault file.", path.display()))?;
+        if vault.format != VAULT_FORMAT
+            || vault.version != VAULT_VERSION
+            || vault.algorithm != VAULT_ALGORITHM
+        {
+            return Err(format!(
+                "Could not open {}: unsupported or corrupted vault format.",
+                path.display()
+            ));
+        }
+        let mut key = match read_key(credentials)
+            .map_err(|err| format!("Could not open {}: {err}.", path.display()))?
+        {
+            Some(key) => key,
+            None => return Err(format!(
+                "Could not open {}: the vault encryption key is missing from the credential store.",
+                path.display()
+            )),
+        };
+        let result = decrypt_accounts(&vault, &key, path);
+        key.fill(0);
+        result
+    } else {
+        let accounts: Vec<Account> = serde_json::from_str(&text).map_err(|err| {
+            format!(
+                "Could not parse {}: invalid data at line {}, column {}",
+                path.display(),
+                err.line(),
+                err.column()
+            )
+        })?;
+        validate_accounts(&accounts)
+            .map_err(|err| format!("Invalid accounts in {}: {err}", path.display()))?;
+        migrate_plaintext(path, &accounts, credentials)?;
+        Ok(accounts)
+    }
+}
+
+fn save_to_path(
+    path: &Path,
+    accounts: &[Account],
+    credentials: &Credentials,
+) -> Result<(), String> {
+    validate_accounts(accounts).map_err(|err| format!("Invalid accounts: {err}"))?;
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("Could not read {}: {err}", path.display())),
+    };
+    let may_create_key = match existing.as_deref() {
+        None => true,
+        Some(text) => text.trim_start().starts_with('['),
+    };
+    let mut key = match read_key(credentials)
+        .map_err(|err| format!("Could not save {}: {err}.", path.display()))?
+    {
+        Some(key) => key,
+        None if may_create_key => {
+            let mut key: [u8; KEY_LEN] =
+                random_bytes().map_err(|err| format!("Could not save {}: {err}.", path.display()))?;
+            if let Err(err) = write_key(credentials, &key) {
+                key.fill(0);
+                return Err(format!("Could not save {}: {err}.", path.display()));
+            }
+            key
+        }
+        None => {
+            return Err(format!(
+                "Could not save {}: the vault encryption key is missing from the credential store. The existing file was left unchanged.",
+                path.display()
+            ))
+        }
+    };
+    let result = write_encrypted(path, accounts, &key);
+    key.fill(0);
+    result
 }
 
 #[cfg(test)]
@@ -598,8 +883,12 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Riot2FA-Rune").join("accounts.json");
-        save_to_path(&path, &[at_limit.clone()]).unwrap();
-        assert_eq!(load_from_path(&path).unwrap(), vec![at_limit.clone()]);
+        let credentials = Credentials::memory();
+        save_to_path(&path, &[at_limit.clone()], &credentials).unwrap();
+        assert_eq!(
+            load_from_path(&path, &credentials).unwrap(),
+            vec![at_limit.clone()]
+        );
 
         let mut over_name = name;
         over_name.push('a');
@@ -609,9 +898,9 @@ mod tests {
             MAX_SHARE_JSON_BYTES + 1
         );
         assert!(manual(&over_name, SEED, &[]).is_err());
-        assert!(save_to_path(&path, &[over_limit.clone()]).is_err());
+        assert!(save_to_path(&path, &[over_limit.clone()], &credentials).is_err());
         fs::write(&path, serde_json::to_vec(&[&over_limit]).unwrap()).unwrap();
-        assert!(load_from_path(&path).is_err());
+        assert!(load_from_path(&path, &credentials).is_err());
         assert!(import(&export(&over_limit), &[]).is_err());
     }
 
@@ -647,7 +936,8 @@ mod tests {
             format!(r#"[{{"name":"Alice","seed":"{SEED}","{marker}":1}}]"#),
         )
         .unwrap();
-        let err = load_from_path(&path).unwrap_err();
+        let credentials = Credentials::memory();
+        let err = load_from_path(&path, &credentials).unwrap_err();
         assert!(err.contains("Could not parse"), "{err}");
         assert!(!err.contains(marker), "{err}");
     }
@@ -794,13 +1084,17 @@ mod tests {
     fn load_missing_file_is_empty_and_reports_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Riot2FA-Rune").join("accounts.json");
-        assert_eq!(load_from_path(&path).unwrap(), Vec::<Account>::new());
+        let credentials = Credentials::memory();
+        assert_eq!(
+            load_from_path(&path, &credentials).unwrap(),
+            Vec::<Account>::new()
+        );
 
         let app_dir = path.parent().unwrap();
         fs::create_dir_all(app_dir).unwrap();
 
         fs::write(&path, "{not json").unwrap();
-        let err = load_from_path(&path).unwrap_err();
+        let err = load_from_path(&path, &credentials).unwrap_err();
         assert!(err.contains("parse"), "{err}");
 
         let bad_documents = [
@@ -818,41 +1112,65 @@ mod tests {
         ];
         for document in bad_documents {
             fs::write(&path, document).unwrap();
-            assert!(load_from_path(&path).is_err(), "accepted {document}");
+            assert!(
+                load_from_path(&path, &credentials).is_err(),
+                "accepted {document}"
+            );
         }
 
         fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
-        assert!(load_from_path(&path).is_err());
+        assert!(load_from_path(&path, &credentials).is_err());
 
         fs::write(&path, "[]").unwrap();
-        assert_eq!(load_from_path(&path).unwrap(), Vec::<Account>::new());
+        assert_eq!(
+            load_from_path(&path, &credentials).unwrap(),
+            Vec::<Account>::new()
+        );
 
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
-        let err = load_from_path(&path).unwrap_err();
+        let err = load_from_path(&path, &credentials).unwrap_err();
         assert!(err.contains("read"), "{err}");
     }
 
     #[test]
-    fn save_is_atomic_owner_only_and_round_trips() {
+    fn save_is_encrypted_atomic_owner_only_and_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let app_dir = dir.path().join("Riot2FA-Rune");
         let path = app_dir.join("accounts.json");
         let accounts = vec![account("Alice", SEED), account("Bob", SEED_2)];
+        let credentials = Credentials::memory();
 
-        save_to_path(&path, &accounts).unwrap();
-        assert_eq!(load_from_path(&path).unwrap(), accounts);
+        save_to_path(&path, &accounts, &credentials).unwrap();
+        assert_eq!(load_from_path(&path, &credentials).unwrap(), accounts);
 
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.ends_with('\n'));
+        assert!(!text.contains("Alice"));
+        assert!(!text.contains("Bob"));
+        assert!(!text.contains(SEED));
+        assert!(!text.contains(SEED_2));
         let value: Value = serde_json::from_str(&text).unwrap();
-        let array = value.as_array().unwrap();
-        assert_eq!(array.len(), 2);
-        for item in array {
-            let object = item.as_object().unwrap();
-            let keys: BTreeSet<_> = object.keys().map(String::as_str).collect();
-            assert_eq!(keys, BTreeSet::from(["name", "seed"]));
-        }
+        let object = value.as_object().unwrap();
+        let keys: BTreeSet<_> = object.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from(["algorithm", "ciphertext", "format", "nonce", "version"])
+        );
+        assert_eq!(object["format"], VAULT_FORMAT);
+        assert_eq!(object["version"], VAULT_VERSION);
+        assert_eq!(object["algorithm"], VAULT_ALGORITHM);
+        let nonce = B64.decode(object["nonce"].as_str().unwrap()).unwrap();
+        assert_eq!(nonce.len(), NONCE_LEN);
+        let ciphertext = B64.decode(object["ciphertext"].as_str().unwrap()).unwrap();
+        assert!(ciphertext.len() >= TAG_LEN);
+        let first_nonce = object["nonce"].clone();
+        let first_ciphertext = object["ciphertext"].clone();
+
+        let stored = credentials.read(CREDENTIAL_SERVICE).unwrap().unwrap();
+        assert_eq!(stored.account(), CREDENTIAL_ACCOUNT);
+        assert_eq!(stored.secret().len(), KEY_LEN);
+        assert!(stored.secret().iter().any(|&byte| byte != 0));
 
         let mut entries: Vec<_> = fs::read_dir(&app_dir)
             .unwrap()
@@ -875,11 +1193,222 @@ mod tests {
         }
 
         let replacement = vec![account("Carol", SEED_2)];
-        save_to_path(&path, &replacement).unwrap();
-        assert_eq!(load_from_path(&path).unwrap(), replacement);
+        save_to_path(&path, &replacement, &credentials).unwrap();
+        assert_eq!(load_from_path(&path, &credentials).unwrap(), replacement);
+        let changed: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_ne!(changed["nonce"], first_nonce);
+        assert_ne!(changed["ciphertext"], first_ciphertext);
+        let stored_again = credentials.read(CREDENTIAL_SERVICE).unwrap().unwrap();
+        assert_eq!(stored_again.secret(), stored.secret());
 
-        save_to_path(&path, &[]).unwrap();
-        assert_eq!(load_from_path(&path).unwrap(), Vec::<Account>::new());
+        save_to_path(&path, &[], &credentials).unwrap();
+        assert_eq!(
+            load_from_path(&path, &credentials).unwrap(),
+            Vec::<Account>::new()
+        );
+    }
+
+    #[test]
+    fn legacy_plaintext_vault_loads_and_migrates() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("Riot2FA-Rune");
+        let path = app_dir.join("accounts.json");
+        fs::create_dir_all(&app_dir).unwrap();
+        let accounts = vec![account("Alice", SEED), account("Bob", SEED_2)];
+        let legacy = serde_json::to_vec_pretty(&accounts).unwrap();
+        fs::write(&path, &legacy).unwrap();
+        let credentials = Credentials::memory();
+
+        assert_eq!(load_from_path(&path, &credentials).unwrap(), accounts);
+        let migrated = fs::read(&path).unwrap();
+        assert_ne!(migrated, legacy);
+        let text = String::from_utf8(migrated.clone()).unwrap();
+        assert!(!text.contains("Alice"));
+        assert!(!text.contains(SEED));
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["format"], VAULT_FORMAT);
+        assert_eq!(
+            credentials
+                .read(CREDENTIAL_SERVICE)
+                .unwrap()
+                .unwrap()
+                .secret()
+                .len(),
+            KEY_LEN
+        );
+
+        assert_eq!(load_from_path(&path, &credentials).unwrap(), accounts);
+        assert_eq!(fs::read(&path).unwrap(), migrated);
+    }
+
+    #[test]
+    fn plaintext_vault_stays_recoverable_after_invalid_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("Riot2FA-Rune");
+        let path = app_dir.join("accounts.json");
+        fs::create_dir_all(&app_dir).unwrap();
+        let accounts = vec![account("Alice", SEED)];
+        let legacy = serde_json::to_vec_pretty(&accounts).unwrap();
+        fs::write(&path, &legacy).unwrap();
+        let credentials = Credentials::memory();
+        credentials
+            .write(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT, b"short")
+            .unwrap();
+
+        let err = load_from_path(&path, &credentials).unwrap_err();
+        assert!(err.contains("invalid"), "{err}");
+        assert!(err.contains("left unchanged"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), legacy);
+
+        assert!(credentials.delete(CREDENTIAL_SERVICE).unwrap());
+        assert_eq!(load_from_path(&path, &credentials).unwrap(), accounts);
+        let migrated = fs::read(&path).unwrap();
+        assert!(!String::from_utf8(migrated).unwrap().contains(SEED));
+    }
+
+    #[test]
+    fn missing_credential_key_does_not_overwrite_encrypted_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Riot2FA-Rune").join("accounts.json");
+        let credentials = Credentials::memory();
+        save_to_path(&path, &[account("Alice", SEED)], &credentials).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let empty = Credentials::memory();
+        let err = load_from_path(&path, &empty).unwrap_err();
+        assert!(err.contains("missing"), "{err}");
+        assert!(err.contains("credential store"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let err = save_to_path(&path, &[account("Mallory", SEED_2)], &empty).unwrap_err();
+        assert!(err.contains("missing"), "{err}");
+        assert!(err.contains("left unchanged"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(empty.read(CREDENTIAL_SERVICE).unwrap().is_none());
+    }
+
+    #[test]
+    fn invalid_credential_key_is_rejected_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Riot2FA-Rune").join("accounts.json");
+        let credentials = Credentials::memory();
+        save_to_path(&path, &[account("Alice", SEED)], &credentials).unwrap();
+        let before = fs::read(&path).unwrap();
+        credentials
+            .write(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT, b"short")
+            .unwrap();
+
+        let err = load_from_path(&path, &credentials).unwrap_err();
+        assert!(err.contains("invalid"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let err = save_to_path(&path, &[account("Bob", SEED_2)], &credentials).unwrap_err();
+        assert!(err.contains("invalid"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn tampered_vault_is_rejected_without_modification() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Riot2FA-Rune").join("accounts.json");
+        let credentials = Credentials::memory();
+        let accounts = vec![account("Alice", SEED)];
+        save_to_path(&path, &accounts, &credentials).unwrap();
+        let original = fs::read(&path).unwrap();
+        let value: Value = serde_json::from_slice(&original).unwrap();
+
+        let rejected = |bytes: &[u8], needle: &str| {
+            fs::write(&path, bytes).unwrap();
+            let err = load_from_path(&path, &credentials).unwrap_err();
+            assert!(
+                err.to_ascii_lowercase().contains(needle),
+                "expected {needle:?} in {err}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        };
+
+        let mut bad_nonce_value = value.clone();
+        let mut nonce = B64
+            .decode(bad_nonce_value["nonce"].as_str().unwrap())
+            .unwrap();
+        nonce[0] ^= 0x01;
+        bad_nonce_value["nonce"] = Value::String(B64.encode(nonce));
+        rejected(&serde_json::to_vec(&bad_nonce_value).unwrap(), "tampered");
+
+        let mut bad_ciphertext_value = value.clone();
+        let mut ciphertext = B64
+            .decode(bad_ciphertext_value["ciphertext"].as_str().unwrap())
+            .unwrap();
+        *ciphertext.last_mut().unwrap() ^= 0x01;
+        bad_ciphertext_value["ciphertext"] = Value::String(B64.encode(ciphertext));
+        rejected(
+            &serde_json::to_vec(&bad_ciphertext_value).unwrap(),
+            "tampered",
+        );
+
+        let mut bad_nonce_text = value.clone();
+        bad_nonce_text["nonce"] = Value::String("!!!".to_string());
+        rejected(&serde_json::to_vec(&bad_nonce_text).unwrap(), "corrupted");
+
+        let mut bad_algorithm = value.clone();
+        bad_algorithm["algorithm"] = Value::String("aes-128-gcm".to_string());
+        rejected(&serde_json::to_vec(&bad_algorithm).unwrap(), "corrupted");
+
+        let mut bad_version = value.clone();
+        bad_version["version"] = Value::from(2);
+        rejected(&serde_json::to_vec(&bad_version).unwrap(), "corrupted");
+
+        let mut unknown_field = value.clone();
+        unknown_field["extra"] = Value::Bool(true);
+        rejected(&serde_json::to_vec(&unknown_field).unwrap(), "parse");
+
+        rejected(b"{not json", "parse");
+
+        fs::write(&path, &original).unwrap();
+        assert_eq!(load_from_path(&path, &credentials).unwrap(), accounts);
+    }
+
+    #[test]
+    fn load_missing_file_does_not_touch_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Riot2FA-Rune").join("accounts.json");
+        let credentials = Credentials::memory();
+        assert_eq!(
+            load_from_path(&path, &credentials).unwrap(),
+            Vec::<Account>::new()
+        );
+        assert!(credentials.read(CREDENTIAL_SERVICE).unwrap().is_none());
+    }
+
+    #[test]
+    fn keys_are_random_and_live_in_the_credential_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_path = dir.path().join("one").join("accounts.json");
+        let second_path = dir.path().join("two").join("accounts.json");
+        let first = Credentials::memory();
+        let second = Credentials::memory();
+
+        save_to_path(&first_path, &[account("Alice", SEED)], &first).unwrap();
+        save_to_path(&second_path, &[account("Alice", SEED)], &second).unwrap();
+        let first_key = first.read(CREDENTIAL_SERVICE).unwrap().unwrap();
+        let second_key = second.read(CREDENTIAL_SERVICE).unwrap().unwrap();
+        assert_eq!(first_key.secret().len(), KEY_LEN);
+        assert_eq!(second_key.secret().len(), KEY_LEN);
+        assert_ne!(first_key.secret(), second_key.secret());
+
+        assert_eq!(
+            load_from_path(&first_path, &first.clone()).unwrap(),
+            vec![account("Alice", SEED)]
+        );
+        assert!(load_from_path(&first_path, &Credentials::memory()).is_err());
+    }
+
+    #[test]
+    fn credential_errors_are_described_clearly() {
+        assert!(credential_error(CredentialError::Denied).contains("locked"));
+        assert!(credential_error(CredentialError::Denied).contains("denied"));
+        assert!(credential_error(CredentialError::Unsupported).contains("credential store"));
+        assert!(credential_error(CredentialError::Failed("busy".to_string())).contains("busy"));
     }
 
     #[cfg(unix)]
@@ -894,8 +1423,9 @@ mod tests {
         fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(&path, "[]").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let credentials = Credentials::memory();
 
-        save_to_path(&path, &[account("Alice", SEED)]).unwrap();
+        save_to_path(&path, &[account("Alice", SEED)], &credentials).unwrap();
         assert_eq!(
             fs::metadata(&app_dir).unwrap().permissions().mode() & 0o777,
             0o700
@@ -910,7 +1440,8 @@ mod tests {
     fn save_rejects_invalid_accounts_without_writing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Riot2FA-Rune").join("accounts.json");
-        save_to_path(&path, &[account("Alice", SEED)]).unwrap();
+        let credentials = Credentials::memory();
+        save_to_path(&path, &[account("Alice", SEED)], &credentials).unwrap();
         let before = fs::read(&path).unwrap();
 
         let bad_batches = [
@@ -921,12 +1452,14 @@ mod tests {
             vec![account("Alice", SEED), account("Bob", SEED)],
         ];
         for batch in bad_batches {
-            assert!(save_to_path(&path, &batch).is_err());
+            assert!(save_to_path(&path, &batch, &credentials).is_err());
             assert_eq!(fs::read(&path).unwrap(), before);
         }
 
         let new_path = dir.path().join("Riot2FA-Rune").join("other.json");
-        assert!(save_to_path(&new_path, &[account("Alice", "bad")]).is_err());
+        let fresh = Credentials::memory();
+        assert!(save_to_path(&new_path, &[account("Alice", "bad")], &fresh).is_err());
         assert!(!new_path.exists());
+        assert!(fresh.read(CREDENTIAL_SERVICE).unwrap().is_none());
     }
 }

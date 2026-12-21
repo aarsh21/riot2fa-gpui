@@ -37,6 +37,7 @@ fn app_spec(headless: bool) -> AppSpec<ui::State> {
         min_size: Some(MIN_SIZE),
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
+        setup: Some(ui::setup),
         poll: Some(ui::poll),
         on_key: Some(ui::on_key),
         scenes: if headless { ui::SCENES } else { &[] },

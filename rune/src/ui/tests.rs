@@ -1,4 +1,3 @@
-
 #[cfg(target_os = "linux")]
 use std::ffi::OsString;
 #[cfg(target_os = "linux")]
@@ -7,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::clipboard::MemoryClipboard;
 use rune::{CopyError, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, Tx};
@@ -49,6 +48,7 @@ impl Sandbox {
         let dir = tempfile::tempdir().expect("temp config dir");
         let previous = std::env::var_os("XDG_CONFIG_HOME");
         std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        crate::vault::clear_test_credentials();
         Self {
             _dir: dir,
             _guard: guard,
@@ -125,6 +125,23 @@ fn frames(rt: &mut Runtime<State>, count: usize) {
     for _ in 0..count {
         rt.frame(DT);
     }
+}
+
+fn wait_for(rt: &mut Runtime<State>, mut done: impl FnMut(&State) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        rt.frame(DT);
+        if done(&rt.state) {
+            frames(rt, 2);
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for state");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn wait_for_load(rt: &mut Runtime<State>) {
+    wait_for(rt, |state| !state.is_loading());
 }
 
 fn click(rt: &mut Runtime<State>, key: &str) {
@@ -365,9 +382,9 @@ fn empty_and_mobile_views_do_not_redraw_without_feedback() {
 #[test]
 fn manual_add_validates_with_keyboard_and_persists_to_isolated_vault() {
     let sandbox = Sandbox::new();
-    let state = State::load();
-    assert!(state.storage_ready());
-    let mut rt = runtime(state);
+    let mut rt = runtime(State::load());
+    wait_for_load(&mut rt);
+    assert!(rt.state.storage_ready());
 
     press(&mut rt, Key::Command('n'), Mods::CMD);
     assert_eq!(rt.state.modal, Some(Modal::AddManual));
@@ -407,6 +424,7 @@ fn manual_add_validates_with_keyboard_and_persists_to_isolated_vault() {
         "secure field must not expose the typed secret"
     );
     press(&mut rt, Key::Enter, Mods::NONE);
+    wait_for(&mut rt, |state| state.modal.is_none());
 
     assert_eq!(rt.state.modal, None);
     assert_eq!(rt.state.accounts.len(), 1);
@@ -444,9 +462,9 @@ fn share_copy_and_import_round_trip_through_dialogs() {
     let original = account("Demo Account", VECTOR_SEED);
     let incoming = account("Imported Alt", DEMO_SEED_2);
     vault::save(std::slice::from_ref(&original)).unwrap();
-    let state = State::load();
-    assert_eq!(state.accounts, vec![original.clone()]);
-    let (mut rt, board) = runtime_with_board(state);
+    let (mut rt, board) = runtime_with_board(State::load());
+    wait_for_load(&mut rt);
+    assert_eq!(rt.state.accounts, vec![original.clone()]);
 
     click(&mut rt, "account-menu-0");
     click(&mut rt, "row-action-share");
@@ -520,6 +538,7 @@ fn share_copy_and_import_round_trip_through_dialogs() {
         "underlying secret must not appear in reflected UI"
     );
     press(&mut rt, Key::Enter, Mods::NONE);
+    wait_for(&mut rt, |state| state.modal.is_none());
     assert_eq!(rt.state.modal, None);
     assert_eq!(rt.state.accounts.len(), 2);
     assert_eq!(rt.state.accounts[1], incoming);
@@ -538,6 +557,7 @@ fn removal_requires_confirmation_and_rolls_back_failed_saves() {
     let second = account("Smurf Account", DEMO_SEED);
     vault::save(&[first.clone(), second.clone()]).unwrap();
     let mut rt = runtime(State::load());
+    wait_for_load(&mut rt);
 
     click(&mut rt, "account-menu-0");
     click(&mut rt, "row-action-remove");
@@ -560,6 +580,12 @@ fn removal_requires_confirmation_and_rolls_back_failed_saves() {
     click(&mut rt, "account-menu-0");
     click(&mut rt, "row-action-remove");
     click(&mut rt, "remove-submit");
+    wait_for(&mut rt, |state| {
+        matches!(
+            state.modal,
+            Some(Modal::ConfirmRemove { error: Some(_), .. })
+        )
+    });
     assert_eq!(
         rt.state.accounts.len(),
         2,
@@ -580,6 +606,7 @@ fn removal_requires_confirmation_and_rolls_back_failed_saves() {
     fs::remove_file(sandbox.app_dir()).unwrap();
     vault::save(&[first, second]).unwrap();
     click(&mut rt, "remove-submit");
+    wait_for(&mut rt, |state| state.modal.is_none());
     assert_eq!(rt.state.modal, None);
     assert_eq!(rt.state.accounts, vec![account("Smurf Account", DEMO_SEED)]);
     assert_eq!(vault::load().unwrap(), rt.state.accounts);
@@ -597,6 +624,7 @@ fn add_and_import_roll_back_when_save_fails() {
     let incoming = account("Incoming Account", DEMO_SEED_3);
     vault::save(std::slice::from_ref(&original)).unwrap();
     let mut rt = runtime(State::load());
+    wait_for_load(&mut rt);
 
     fs::remove_file(sandbox.vault_path()).unwrap();
     fs::remove_dir(sandbox.app_dir()).unwrap();
@@ -608,6 +636,7 @@ fn add_and_import_roll_back_when_save_fails() {
     click(&mut rt, "manual-secret-input");
     paste(&mut rt, DEMO_SEED_2);
     click(&mut rt, "manual-submit");
+    wait_for(&mut rt, |state| state.manual_save_error.is_some());
     assert_eq!(rt.state.modal, Some(Modal::AddManual));
     assert_eq!(rt.state.accounts, vec![original.clone()]);
     assert!(rt.state.manual_save_error.as_deref().is_some_and(|e| {
@@ -624,6 +653,7 @@ fn add_and_import_roll_back_when_save_fails() {
     click(&mut rt, "open-import");
     paste(&mut rt, &vault::export(&incoming));
     press(&mut rt, Key::Enter, Mods::NONE);
+    wait_for(&mut rt, |state| state.import_save_error.is_some());
     assert_eq!(rt.state.modal, Some(Modal::Import));
     assert_eq!(rt.state.accounts, vec![original]);
     assert!(rt.state.import_save_error.as_deref().is_some_and(|e| {
@@ -645,10 +675,10 @@ fn load_failure_guards_the_vault_until_retry_succeeds() {
     let broken_bytes = b"{not valid json".to_vec();
     fs::write(sandbox.vault_path(), &broken_bytes).unwrap();
 
-    let state = State::load();
-    assert!(state.load_error.is_some());
-    assert!(state.accounts.is_empty());
-    let mut rt = runtime(state);
+    let mut rt = runtime(State::load());
+    wait_for_load(&mut rt);
+    assert!(rt.state.load_error.is_some());
+    assert!(rt.state.accounts.is_empty());
 
     assert!(rt.find("open-manual").is_none());
     assert!(rt.find("open-import").is_none());
@@ -670,6 +700,12 @@ fn load_failure_guards_the_vault_until_retry_succeeds() {
     assert_eq!(fs::read(sandbox.vault_path()).unwrap(), broken_bytes);
 
     click(&mut rt, "retry-load");
+    wait_for(&mut rt, |state| {
+        !state.is_loading()
+            && state.toast.as_ref().is_some_and(|toast| {
+                toast.text == "Still couldn't load your accounts. Nothing was changed."
+            })
+    });
     assert!(rt.state.load_error.is_some());
     assert_eq!(
         rt.state.toast.as_ref().map(|t| t.text.as_str()),
@@ -679,6 +715,7 @@ fn load_failure_guards_the_vault_until_retry_succeeds() {
 
     fs::write(sandbox.vault_path(), b"[]").unwrap();
     click(&mut rt, "retry-load");
+    wait_for(&mut rt, |state| state.storage_ready());
     assert!(rt.state.storage_ready());
     assert_eq!(
         rt.state.toast.as_ref().map(|t| t.text.as_str()),
@@ -686,6 +723,82 @@ fn load_failure_guards_the_vault_until_retry_succeeds() {
     );
     click(&mut rt, "open-manual");
     assert_eq!(rt.state.modal, Some(Modal::AddManual));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_plaintext_vault_migrates_and_encrypts_from_ui_load() {
+    let sandbox = Sandbox::new();
+    let accounts = vec![account("Legacy One", VECTOR_SEED)];
+    let legacy = serde_json::to_vec_pretty(&accounts).unwrap();
+    fs::create_dir_all(sandbox.app_dir()).unwrap();
+    fs::write(sandbox.vault_path(), &legacy).unwrap();
+
+    let mut rt = runtime(State::load());
+    wait_for_load(&mut rt);
+    assert!(rt.state.storage_ready());
+    assert_eq!(rt.state.accounts, accounts);
+    assert_eq!(text_of(&rt, "account-name-0"), "Legacy One");
+
+    let stored = fs::read(sandbox.vault_path()).unwrap();
+    assert_ne!(stored, legacy);
+    let text = String::from_utf8(stored).unwrap();
+    assert!(!text.contains("Legacy One"));
+    assert!(!text.contains(VECTOR_SEED));
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["format"], "riot2fa-rune-vault");
+    assert_eq!(vault::load().unwrap(), accounts);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_key_shows_protected_error_and_preserves_vault() {
+    let sandbox = Sandbox::new();
+    let accounts = vec![account("Protected", VECTOR_SEED)];
+    vault::save(&accounts).unwrap();
+    let before = fs::read(sandbox.vault_path()).unwrap();
+    vault::clear_test_credentials();
+
+    let mut rt = runtime(State::load());
+    wait_for_load(&mut rt);
+    assert!(!rt.state.storage_ready());
+    assert!(rt.state.accounts.is_empty());
+    let error = rt.state.load_error.as_deref().expect("load error");
+    assert!(error.contains("missing"), "{error}");
+    assert!(error.contains("credential store"), "{error}");
+    assert!(rt.find("open-manual").is_none());
+    assert!(rt.find("open-import").is_none());
+    assert_eq!(fs::read(sandbox.vault_path()).unwrap(), before);
+    assert!(vault::load().is_err());
+    assert_eq!(fs::read(sandbox.vault_path()).unwrap(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tampered_vault_shows_error_and_preserves_file() {
+    let sandbox = Sandbox::new();
+    vault::save(&[account("Tamper Target", VECTOR_SEED)]).unwrap();
+    let original = fs::read_to_string(sandbox.vault_path()).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
+    let ciphertext = value["ciphertext"].as_str().unwrap();
+    let mut chars: Vec<char> = ciphertext.chars().collect();
+    chars[0] = if chars[0] == 'A' { 'B' } else { 'A' };
+    value["ciphertext"] = serde_json::Value::String(chars.into_iter().collect());
+    let tampered = serde_json::to_vec(&value).unwrap();
+    fs::write(sandbox.vault_path(), &tampered).unwrap();
+
+    let mut rt = runtime(State::load());
+    wait_for_load(&mut rt);
+    assert!(!rt.state.storage_ready());
+    assert!(rt.state.accounts.is_empty());
+    let error = rt.state.load_error.as_deref().expect("load error");
+    let lower = error.to_ascii_lowercase();
+    assert!(
+        lower.contains("tampered") || lower.contains("decrypt"),
+        "{error}"
+    );
+    assert!(rt.find("open-manual").is_none());
+    assert_eq!(fs::read(sandbox.vault_path()).unwrap(), tampered);
 }
 
 #[test]

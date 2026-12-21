@@ -1,4 +1,3 @@
-
 use rune::{col, el, icon, row, text, Align, Cx, El, ScrollSpec, TextStyle, Tx};
 use rune_kit::{
     Button, ButtonVariant, Callout, CalloutVariant, ControlSize, IconButton, IconButtonVariant,
@@ -111,10 +110,17 @@ fn nav(state: &State, k: &Kit) -> El {
 
 fn accounts_page(state: &State, k: &Kit, layers: &mut Vec<El>, window_h: f32) -> El {
     let ready = state.storage_ready();
+    let loading = state.is_loading();
     let populated = ready && !state.accounts.is_empty();
     let max_card_h = (window_h - 204.0).max(140.0);
 
-    let (count_label, subtitle, subtitle_color) = if state.load_error.is_some() {
+    let (count_label, subtitle, subtitle_color) = if loading {
+        (
+            "Loading…".to_string(),
+            "Unlocking your saved accounts.".to_string(),
+            k.c.text_muted,
+        )
+    } else if state.load_error.is_some() {
         (
             "Load failed".to_string(),
             "Writing is disabled to protect your saved file.".to_string(),
@@ -154,7 +160,7 @@ fn accounts_page(state: &State, k: &Kit, layers: &mut Vec<El>, window_h: f32) ->
                                 .color(k.c.text_base),
                         )
                         .child(text(count_label).font(k.ty.small_medium.lh(16.0)).color(
-                            if state.load_error.is_some() {
+                            if !loading && state.load_error.is_some() {
                                 k.c.danger.fg
                             } else {
                                 k.c.text_muted
@@ -194,7 +200,9 @@ fn accounts_page(state: &State, k: &Kit, layers: &mut Vec<El>, window_h: f32) ->
         .key("accounts-card")
         .clip_rounded(k.radius.lg);
 
-    if let Some(error) = &state.load_error {
+    if loading {
+        card = card.h(max_card_h).child(loading_state(k));
+    } else if let Some(error) = &state.load_error {
         card = card.h(max_card_h).child(load_error_state(error, k));
     } else if state.accounts.is_empty() {
         card = card.h(max_card_h).child(empty_state(k));
@@ -306,6 +314,38 @@ fn empty_state(k: &Kit) -> El {
                 .font(SMALL)
                 .color(k.c.text_faint)
                 .mt(4.0),
+        )
+}
+
+fn loading_state(k: &Kit) -> El {
+    col()
+        .key("accounts-loading")
+        .w_full()
+        .h_full()
+        .center()
+        .gap(8.0)
+        .px(32.0)
+        .child(
+            el().size(48.0, 48.0)
+                .radius(14.0)
+                .fill(k.c.layer_02)
+                .center()
+                .box_shadow(style::inset_ring(k))
+                .child(icon(&ic::LOCK, 24.0).color(k.c.text_muted)),
+        )
+        .child(
+            text("Unlocking your accounts")
+                .font(PAGE_TITLE)
+                .color(k.c.text_base)
+                .mt(2.0),
+        )
+        .child(
+            text("Reading the vault encryption key from your system credential store.")
+                .font(BODY)
+                .color(k.c.text_muted)
+                .wrap()
+                .align(Align::Center)
+                .max_w(360.0),
         )
 }
 
