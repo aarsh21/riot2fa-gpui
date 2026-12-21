@@ -5,17 +5,25 @@ The Riot 2FA desktop app, built on
 `d721db38fc29469ce1c6eaba7b48a0f3915fdb3a`. It does not use GPUI. The repository
 root is a Cargo virtual workspace whose sole package is this `rune/` package.
 
-The window uses Rune's OpenCode dark theme (Inter and IBM Plex Mono, a neutral
-near-black surface, blue accent, muted hairlines), fitted 480-point dialogs for
-every form and confirmation, and a compact card of account rows.
+The window uses Rune's OpenCode dark theme (Inter and IBM Plex Mono on a neutral
+near-black surface) with softer state colours, fitted 420-point dialogs for every
+form and confirmation, and a compact card of account rows. `src/ui/style.rs` owns
+the palette, type scale, and motion:
+
+- Buttons shrink to 0.97 while pressed. Codes, the copy mark, and toasts swap
+  with a short blur and fade. Everything eases out and finishes within 300 ms,
+  and exits run faster than entrances.
+- Switching tabs never animates, because people do it often and from the
+  keyboard.
+- Rune applies the system's reduced-motion setting to all of it.
 
 ## What it does
 
-- Lists saved accounts with live 6-digit HMAC-SHA256 TOTP codes, a countdown,
-  and a smooth 30-second progress bar.
-- Codes are masked (`••• •••`) until you reveal them. The row eye button toggles
-  only the code; secrets stay masked in the list.
-- Copy code recomputes the current 6-digit code from wall-clock time at click,
+- Lists saved accounts with live 6-digit HMAC-SHA256 TOTP codes. All codes change
+  together, so one countdown above the list covers every row.
+- Codes are masked (`••• •••`) until you reveal them with the row's eye button.
+  Secrets never appear in the list.
+- Clicking an account copies its code. Copying recomputes the current 6-digit code from wall-clock time at click,
   uses Rune's `copy_then` confirmation, and only then shows the row's check mark
   and success toast.
 - Copy secret (row menu and secret dialog) and Copy code (share dialog) use
@@ -32,14 +40,14 @@ every form and confirmation, and a compact card of account rows.
   saved session re-registers push approval for this device in the background.
 - Remove account always requires confirmation. Failed removals keep both the
   account and the dialog open with the storage error.
-- The **Android** tab emulates Riot Mobile on this PC:
-  - **Add via Riot login** opens a separate headful Chromium window using
+- The **Sign-in** tab emulates Riot Mobile on this PC:
+  - **Add with Riot login** opens a separate headful browser window using
     `chromiumoxide` with stealth launch flags and no `Runtime.enable`/viewport
     emulation, waits for the Riot account login cookies, checks that email-based
     MFA is enabled, calls Riot's `riotmobile/enable` endpoint for the TOTP
     secret, verifies it when possible, mints an access token from the saved SSO
     cookies, and registers this PC's FCM token with Riot MPS. It requires system
-    Chrome or Chromium (`/usr/bin/chromium`, `/usr/bin/google-chrome`,
+    Chrome, Edge, or Chromium (`/usr/bin/chromium`, `/usr/bin/google-chrome`,
     `/usr/bin/chromium-browser`, `/snap/bin/chromium`, or macOS app paths; set
     `RIOT2FA_CHROME` to override). hCaptcha may still ask for an interactive
     challenge in the browser.
@@ -58,16 +66,18 @@ every form and confirmation, and a compact card of account rows.
     open even when the window is hidden to the tray.
   - **QR sign-in** checks for a Riot-login account, hides the window briefly,
     captures all displays, decodes any QR code on screen with `rqrr`, restores
-    the window, lets you pick an account (duplicate names include a puuid tail),
+    the window, asks which account to use when several are linked (duplicate names
+    include a puuid tail),
     fetches the sign-in details from Riot, confirms the location/time, and
     approves with the account's saved Riot session. Rotated SSO cookies and
     minted access tokens are saved to the encrypted vault before confirmation.
-  - The Android page shows the push listener status badge, Android-ready
-    account rows, and an info notice. Login, QR scan, approval, geocoding, and
+  - The Sign-in page shows the push listener status and what each account can do
+    (**Approvals and QR**, **QR only**, or **Codes only**). Login, QR scan, approval, geocoding, and
     reverse-geocoding network work run through `rune::Latest` jobs and wake
     `poll` through the setup waker.
-- **Codes** and **Android** are the only tabs. The bottom of the **Android**
-  page includes the official phone app setup guide: open
+- **Codes** and **Sign-in** are the only tabs. The **Sign-in**
+  page includes the official phone app setup guide, collapsed under **Use the
+  official phone app instead**: open
   `https://account.riotgames.com/` in the default browser, enable email MFA
   first, install and sign in to the official Riot Mobile app on your phone,
   choose **Activate**, and scan the QR code with the phone app. The controls
@@ -86,7 +96,7 @@ every form and confirmation, and a compact card of account rows.
   release** link to the official GitHub release page; it never downloads or
   installs updates. Headless and test runs never start a check.
 - Empty, load-error, and long account lists have dedicated layouts; long lists
-  and the Android page (including the official phone guide) scroll with the
+  and the Sign-in page (including the official phone guide) scroll with the
   mouse wheel, trackpad, or keyboard.
 
 ## Build and launch
@@ -103,7 +113,7 @@ Requirements:
 - Optional `RIOT2FA_FCM_API_KEY` environment variable or `.fcm_api_key` file at
   the repository root (gitignored) to bake Riot's Firebase API key into the
   binary at build time. Without it, push approval is unavailable.
-- Chrome or Chromium for **Add via Riot login**, or `RIOT2FA_CHROME` pointing at
+- Chrome, Edge, or Chromium for **Add with Riot login**, or `RIOT2FA_CHROME` pointing at
   an executable.
 - A persistent, unlocked system credential store for the vault key: macOS
   Keychain, Windows Credential Manager, or a Linux Secret Service provider over
@@ -139,7 +149,7 @@ single-instance claiming and tray attachment, start from synthetic in-memory
 state, never start the FCM listener or network jobs, and never load or write the
 saved vault, FCM files, or credential store.
 
-## Android tab and network work
+## Sign-in tab and network work
 
 Network and screen-capture work is disabled in `cfg(test)` builds and in Rune
 headless runs. In a desktop launch:
@@ -155,8 +165,12 @@ headless runs. In a desktop launch:
 - QR scanning sets a non-dismissible `Working` dialog, hides the main window,
   waits 450 ms for compositing, captures the screens, then reopens the window.
   Capture failures or a missing QR code turn into an error dialog.
-- Login cancellation sets an `AtomicBool` checked by the Chromium cookie poll
-  loop; closing the browser or timing out also dismisses the dialog cleanly.
+- `LoginProgress` holds the login stage (`Opening`, `SigningIn`, `Linking`,
+  `Cancelled`) behind one lock. The browser session races against cancellation,
+  the browser exiting, and a 10-minute timeout. Moving to `Linking` and cancelling
+  exclude each other: once Riot may have turned on 2FA the dialog cannot be
+  dismissed, and a failed save shows the new secret. Quitting from the tray during
+  `Linking` can still lose it.
 
 ## Storage, keyring, and recovery
 
@@ -188,7 +202,7 @@ headless runs. In a desktop launch:
   migrated, or modified.
 - Recovery: if the vault cannot be loaded (missing, locked, or invalid key;
   tampered, corrupted, or unsupported file; invalid accounts), the app shows the
-  error, disables add/import/Android actions, and never writes until **Try
+  error, disables add/import/sign-in actions, and never writes until **Try
   again** succeeds. There is no password-based recovery key: if the
   credential-store key is lost, the encrypted file cannot be decrypted by the
   app. Accounts can be restored from previously exported `RIOT2FA1-…` share
@@ -217,12 +231,12 @@ headless runs. In a desktop launch:
 | Add account | `Ctrl+N` / `⌘N` |
 | Import share code | `Ctrl+I` / `⌘I` |
 | Show Codes tab | `Ctrl+1` / `⌘1` |
-| Show Android tab | `Ctrl+2` / `⌘2` |
+| Show Sign-in tab | `Ctrl+2` / `⌘2` |
 | Submit forms | `Enter` in either text field or on a dialog button |
-| Scroll account list or Android page | Mouse wheel / trackpad over the region |
+| Scroll account list or Sign-in page | Mouse wheel / trackpad over the region |
 
 Shortcuts are ignored while a modal dialog is open. The account list uses
-Rune's vertical scroll viewport; the Android page (including the official phone
+Rune's vertical scroll viewport; the Sign-in page (including the official phone
 guide at the bottom) is also a scroll viewport.
 
 ## Headless usage
@@ -250,7 +264,7 @@ $BIN --scene android-qr-confirm --at 0.5 --snap target/qr-confirm.png
 $BIN --scene android-error --at 0.5 --snap target/android-error.png
 $BIN --scene update-available --snap target/update-available.png
 $BIN --scene accounts --script rune/scripts/remove-demo.json --at 1.6 --snap target/remove-demo.png
-$BIN --scene accounts --script rune/scripts/android-scroll.json --at 1.6 --snap target/android-bottom.png
+$BIN --scene accounts --script rune/scripts/android-scroll.json --at 2.0 --snap target/android-bottom.png
 $BIN --scene accounts --tree target/accounts-tree.json
 ```
 
@@ -260,8 +274,8 @@ scripts are plain Rune headless input scripts:
 - `rune/scripts/remove-demo.json` opens the first account's menu, chooses
   **Remove account**, and confirms removal. On the synthetic `accounts` scene
   this only edits memory.
-- `rune/scripts/android-scroll.json` switches to the Android tab and scrolls
-  down to the official phone app setup guide.
+- `rune/scripts/android-scroll.json` switches to the Sign-in tab, opens the
+  official phone app setup guide, and scrolls down to it.
 
 ### Scenes
 
@@ -283,16 +297,26 @@ scripts are plain Rune headless input scripts:
 | `share-copy-error` | Export code with a clipboard rejection error; code stays visible |
 | `remove-dialog` | Confirmation before removing an account |
 | `remove-error` | Confirmation with a failed-save rollback message |
-| `android` | Android tab with controls, push status, Android-ready accounts, and the official phone guide below |
-| `android-empty` | Android tab with no accounts |
+| `android` | Sign-in tab with push status, controls, and linked accounts |
+| `android-guide` | Sign-in tab with the official phone guide open |
+| `android-unavailable` | Sign-in tab when push approval is unavailable |
+| `android-empty` | Sign-in tab with no accounts |
 | `android-push` | Push login approval prompt with location/map and Allow/Refuse |
-| `android-qr-pick` | QR account picker with two Android-ready accounts |
+| `android-qr-pick` | QR account picker with two linked accounts |
 | `android-qr-confirm` | QR sign-in confirmation with account, location/time, Allow/Cancel |
-| `android-login-busy` | Browser login in progress dialog with Cancel |
-| `android-info` | Success info dialog after a Riot login add |
+| `android-login-opening` | Riot login checklist while the browser opens |
+| `android-login-busy` | Riot login checklist while the user signs in, with Cancel |
+| `android-login-linking` | Riot login checklist while 2FA is turned on; it cannot be dismissed |
+| `android-linked` | Result after a Riot login add with everything working |
+| `android-linked-partial` | Result with approvals off and a short Riot session |
+| `android-push-answering` | Push prompt while the answer is sent |
+| `android-push-failed` | Push prompt after an answer failed, ready to retry |
+| `android-push-expired` | Push prompt that can only be closed |
+| `android-qr-missing` | QR scan that found nothing, with **Scan again** |
 | `android-error` | Error dialog with expanded server details and Copy details |
 | `load-error` | Protected load-failure state with retry |
 | `many-accounts` | Nine synthetic accounts in a scrolling list |
+| `awkward-names` | Very long, one-letter, emoji, CJK, and accented account names |
 | `update-available` | Synthetic accounts with a newer stable release notice and **View release** button |
 
 ### Control keys
@@ -302,24 +326,25 @@ Use these with `rt.click("…")`, headless `{"type": "tap", "key": "…"}`, or
 
 | Area | Keys |
 | --- | --- |
-| Shell | `app`, `app-header`, `app-title`, `local-only-badge`, `view-tabs`, `tab-codes`, `tab-android` |
-| Accounts page | `accounts-page`, `accounts-toolbar`, `accounts-card`, `accounts-scroll`, `accounts-list`, `accounts-empty`, `accounts-load-error`, `load-error-detail`, `retry-load`, `accounts-footer` |
+| Shell | `app`, `app-header`, `app-title`, `view-tabs`, `tab-codes`, `tab-android` |
+| Accounts page | `accounts-page`, `accounts-toolbar`, `codes-countdown`, `codes-timer`, `accounts-card`, `accounts-scroll`, `accounts-list`, `accounts-empty`, `accounts-load-error`, `load-error-detail`, `retry-load`, `accounts-footer` |
 | Toolbar / empty actions | `open-import`, `open-manual` (the same keys whether buttons sit in the toolbar or empty state) |
-| Account row `i` | `account-row-{i}`, `account-name-{i}`, `account-secret-mask-{i}`, `row-code-{i}`, `row-progress-{i}`, `row-timer-{i}`, `row-reveal-{i}`, `row-copy-{i}`, `account-menu-{i}`, `account-actions-{i}` |
+| Account row `i` | `account-row-{i}`, `account-name-{i}`, `row-code-{i}`, `row-copy-{i}` (the row itself), `row-reveal-{i}`, `account-menu-{i}`, `account-actions-{i}` |
 | Row menu items | `row-action-view-secret`, `row-action-copy-secret`, `row-action-share`, `row-action-remove` |
 | Add account dialog | `add-account-dialog`, `manual-name-field`, `manual-name-input`, `manual-secret-field`, `manual-secret-input`, `manual-save-error`, `manual-cancel`, `manual-submit` (built-in close key is `close`) |
 | Import dialog | `import-share-dialog`, `import-code-field`, `import-code-input`, `import-warning`, `import-save-error`, `import-cancel`, `import-submit` |
 | Secret dialog | `view-secret-dialog`, `secret-label`, `secret-value`, `secret-warning`, `secret-copy-error`, `secret-close`, `secret-copy` |
 | Share dialog | `share-account-dialog`, `share-warning`, `share-code-value`, `share-copy-error`, `share-close`, `share-copy` |
 | Remove dialog | `confirm-remove-dialog`, `remove-warning`, `remove-save-error`, `remove-cancel`, `remove-submit` |
-| Android tab | `android-page`, `android-header`, `android-scroll`, `android-content`, `android-actions-card`, `android-add-login`, `android-scan-qr`, `android-load-error`, `android-push-card`, `android-listener-status`, `android-listener-badge`, `android-accounts-card`, `android-accounts-loading`, `android-accounts-error`, `android-accounts-empty`, `android-accounts-list`, `android-account-row-{i}`, `android-account-name-{i}`, `android-account-note-{i}`, `android-account-status-{i}`, `android-account-divider-{i}`, `android-notice`, `android-phone-guide`, `android-phone-header`, `android-phone-badge`, `android-phone-divider`, `android-phone-step-1` … `android-phone-step-5`, `android-phone-step-divider-{i}`, `open-riot-account` |
-| Login busy dialog | `login-busy-dialog`, `login-busy-message`, `login-busy-note`, `login-cancel` |
+| Sign-in tab | `android-page`, `android-scroll`, `android-content`, `android-push-card`, `android-listener-status`, `android-add-login`, `android-scan-qr`, `android-accounts`, `android-accounts-card`, `android-accounts-loading`, `android-accounts-error`, `android-accounts-empty`, `android-accounts-list`, `android-account-row-{i}`, `android-account-name-{i}`, `android-account-status-{i}`, `android-notice`, `android-phone-guide`, `android-phone-header` (opens the guide), `android-phone-steps`, `android-phone-step-1` … `android-phone-step-5`, `open-riot-account` |
+| Login dialog | `login-dialog`, `login-steps`, `login-step-1` … `login-step-3`, `login-note`, `login-cancel` |
+| Login result | `linked-dialog`, `linked-name`, `linked-codes`, `linked-approvals`, `linked-qr`, `linked-note-{i}`, `linked-done` |
 | Working dialog | `working-dialog`, `working-message` |
-| Push prompt | `mfa-prompt-dialog`, `mfa-who`, `mfa-location`, `mfa-map`, `mfa-time`, `mfa-status`, `mfa-refuse`, `mfa-allow` |
+| Push prompt | `mfa-prompt-dialog`, `mfa-who`, `mfa-location`, `mfa-map`, `mfa-time`, `mfa-note`, `mfa-status`, `mfa-refuse`, `mfa-allow`, `mfa-close` |
 | QR picker | `qr-pick-dialog`, `qr-pick-list`, `qr-pick-{account_index}`, `qr-pick-cancel` |
-| QR confirm | `qr-confirm-dialog`, `qr-confirm-name`, `qr-location`, `qr-map`, `qr-time`, `qr-status`, `qr-cancel`, `qr-allow` |
+| QR confirm | `qr-confirm-dialog`, `qr-confirm-name`, `qr-location`, `qr-map`, `qr-time`, `qr-note`, `qr-cancel`, `qr-allow` |
 | Info dialog | `info-dialog`, `info-message`, `info-close` |
-| Error dialog | `error-dialog`, `error-message`, `error-toggle-details`, `error-details`, `error-copy-details`, `error-close` |
+| Error dialog | `error-dialog`, `error-message`, `error-toggle-details`, `error-details`, `error-copy-details`, `error-close`, `error-action` |
 | Release notice | `release-notice`, `open-release-page` |
 | Feedback layer | `toast-layer`; the toast itself is role `status` or `alert`, keyed `toast-{deadline_ms}` so each new message remounts |
 
@@ -327,6 +352,26 @@ In a dialog, the built-in close control is keyed `close`; use a path selector
 such as `add-account-dialog/close` when you need it. Text inputs mount their
 editable node under key `input`, so reflected `presented_focus_key()` reads
 `input`; use the outer keys above for clicks and field targeting.
+
+## Windows installer
+
+`rune bundle --format win-setup` appends a zip of the app to a copy of the app's
+own executable. `src/setup.rs` runs first in `main` on Windows:
+
+- With an attached payload and no arguments, it opens the setup window, which
+  closes a running copy and then runs itself with `--install-windows`.
+- `--install-windows [--desktop-shortcut] [--no-launch]` installs without a
+  window, and `--uninstall [--quiet] [--purge]` removes the app. Both come from
+  Rune's `win_install`, which swaps folders with rollback and writes the
+  shortcuts and the Apps & features entry. `--purge` also deletes the vault.
+
+`build.rs` embeds `assets/icon.ico` (drawn from `assets/icon.svg`), the version,
+and `assets/app.manifest`. In a debug build on Linux or macOS, the setup window's
+`welcome`, `running`, `installing`, `done`, and `failed` scenes render headless:
+
+```sh
+RIOT2FA_SETUP_PREVIEW=1 $BIN --scene welcome --at 0.6 --snap target/setup.png
+```
 
 ## Tests
 
@@ -342,7 +387,7 @@ The suite covers shared TOTP logic, vault validation/encryption/migration and
 keyring failure handling, share-code compatibility with the Python app including
 session fields, FCM push parsing/token wakeups, Chromium login cookie helpers,
 QR decoding, reverse-geocoding parsing, push staleness/geo formatting, tray
-behavior, release-check handling, Android state transitions (push queue, MFA
+behavior, release-check handling, sign-in state transitions (push queue, MFA
 responses, QR session refresh persistence, QR approval, push re-registration),
 and UI flows/dialog rendering. Clipboard behavior is tested with Rune's
 `MemoryClipboard` and explicit `complete_copy` callbacks.
@@ -357,12 +402,12 @@ state and background network jobs are rejected, so tests never touch the real
 platform vault, credential store, FCM files, or network. Native CI is configured
 to build and test on Linux, Windows, and macOS with NASM and `protoc` installed.
 
-See [`../README.md`](../README.md) for the repository overview and Android quick
+See [`../README.md`](../README.md) for the repository overview and sign-in quick
 start.
 
 ## Limitations
 
-- **Add via Riot login** requires Chrome or Chromium on the machine and still
+- **Add with Riot login** requires Chrome, Edge, or Chromium on the machine and still
   depends on Riot's login page and hCaptcha; an interactive challenge may need
   to be solved in the browser window. Chromium's CDP connection still exposes
   some lesser signals beyond what this port hides.
@@ -393,8 +438,8 @@ start.
   fields require the key in the system credential store; if that key is lost,
   restore accounts from previously exported `RIOT2FA1-…` share codes into a
   fresh vault.
-- The UI is intentionally dark and compact. The window starts at 600×660 with a
-  520×480 minimum, and dialogs stay 480 points wide and fit their content up to
+- The UI is intentionally dark and compact. The window starts at 520×640 with a
+  440×480 minimum, and dialogs stay 420 points wide and fit their content up to
   the window height.
 - Release checks notify only through the fixed GitHub release link: there is no
   auto-download or auto-install. Tray integration is included; closing to the

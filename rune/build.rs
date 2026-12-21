@@ -15,4 +15,21 @@ fn main() {
         })
         .unwrap_or_default();
     println!("cargo:rustc-env=RIOT2FA_FCM_API_KEY={key}");
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_windows_resources();
+    }
+}
+
+fn embed_windows_resources() {
+    let resources = rune_update::win_install::resources::Resources::new(
+        std::path::Path::new("assets/icon.ico"),
+        std::path::Path::new("assets/app.manifest"),
+        "riot2fa-rune.exe",
+        env!("CARGO_PKG_VERSION"),
+    )
+    .names("Riot 2FA", "Riot 2FA", "aarsh21");
+    if let Err(err) = rune_update::win_install::resources::embed(&resources) {
+        panic!("{err}");
+    }
 }

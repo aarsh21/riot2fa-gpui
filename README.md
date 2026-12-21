@@ -6,23 +6,24 @@ repository and lives in the sole workspace package under [`rune/`](rune/README.m
 
 ## What it does
 
-- Lists saved accounts with live 6-digit HMAC-SHA256 TOTP codes, a countdown,
-  and a 30-second progress bar.
-- Masks codes until you reveal them; copy actions verify clipboard results
-  before reporting success, and secrets use bounded auto-clearing clipboard
+- Lists saved accounts with live 6-digit HMAC-SHA256 TOTP codes and one shared
+  30-second countdown.
+- Masks codes until you reveal them. Clicking an account copies its code; copy
+  actions verify clipboard results before reporting success, and secrets use bounded auto-clearing clipboard
   writes.
 - Adds accounts manually from a Base32 secret or `otpauth://totp` link, imports
   `RIOT2FA1-…` share codes, exports share codes with an explicit warning, and
   requires confirmation before removing an account.
-- Includes an **Android** tab that manages Riot Mobile 2FA from the desktop,
+- Includes a **Sign-in** tab that manages Riot Mobile 2FA from the desktop,
   matching the workflow of
   [Askin242/RiotGames-Mobile-2FA-Bypass](https://github.com/Askin242/RiotGames-Mobile-2FA-Bypass):
-  - **Add via Riot login** opens a separate Chromium window (system Chrome or
-    Chromium, or the path in `RIOT2FA_CHROME`) with stealth CDP/launch settings,
+  - **Add with Riot login** opens a separate browser window (system Chrome,
+    Edge, or Chromium, or the path in `RIOT2FA_CHROME`) with stealth CDP/launch settings,
     waits for Riot sign-in, checks that email-based 2FA is already enabled,
     enables Riot Mobile MFA, fetches the TOTP secret, verifies it when possible,
-    and registers this PC as a push device. You need to have Chrome or Chromium
-    installed.
+    and registers this PC as a push device. A checklist shows each step. You can
+    cancel until Riot starts turning on 2FA; after that, keep the app open until it
+    finishes, because it is receiving the new secret.
   - **Push login approvals** run a background Firebase Cloud Messaging listener
     using Riot's Android FCM sender. Sign-in attempts for accounts added with
     Riot login raise an Allow / Refuse prompt showing the account, time, and
@@ -30,15 +31,15 @@ repository and lives in the sole workspace package under [`rune/`](rune/README.m
     present, with a Google Maps link). The window is brought forward from the
     tray for each prompt.
   - **QR sign-in** briefly hides the window, captures connected displays,
-    decodes a Riot client sign-in QR code, lets you pick one of the saved
-    Riot-login accounts, shows the sign-in location/time, and approves it with
+    decodes a Riot client sign-in QR code, asks which
+    account to use when several are linked, shows the sign-in location/time, and approves it with
     that account's saved session.
   - Shows push listener status and which accounts have a saved Riot session
     ready for push approval and QR sign-in.
-- Includes the official phone app setup guide inside the **Android** tab
-  (below the desktop controls): enable email MFA first, open the Riot Account
+- Includes the official phone app setup guide inside the **Sign-in** tab, under
+  **Use the official phone app instead**: enable email MFA first, open the Riot Account
   page, sign in to Riot Mobile on your phone, choose Activate, and scan the QR
-  code. **Codes** and **Android** are the only two tabs.
+  code. **Codes** and **Sign-in** are the only two tabs.
 - Export share codes that include saved Riot session fields when present, and
   re-register push approval for this device on import, compatible with the
   Python app's `RIOT2FA1-…` format.
@@ -61,15 +62,30 @@ repository and lives in the sole workspace package under [`rune/`](rune/README.m
   **View release** link to the official GitHub release page; it never downloads
   or installs updates. Headless runs make no release check and stay offline.
 
-## Android tab setup
+## Install on Windows
+
+Download `Riot-2FA-Setup-x86_64.exe` from the
+[latest release](https://github.com/aarsh21/riot2fa-gpui/releases/latest) and
+run it. It installs into `%LOCALAPPDATA%\Programs\Riot 2FA` for your Windows
+account only, needs no administrator rights, and adds a Start menu shortcut, an
+optional desktop shortcut, and an **Apps & features** entry. Run a newer
+installer to update; it replaces the app and leaves your accounts alone.
+
+Uninstall from **Apps & features**. Your encrypted vault stays in
+`%APPDATA%\Riot2FA-Rune` so a later install finds it; delete that folder and the
+`com.riot2fa.rune.vault` entry in Credential Manager to remove it. The files are
+unsigned, so SmartScreen may warn. `riot2fa-rune-windows-x86_64.exe` is the same
+app as a single portable file.
+
+## Sign-in tab setup
 
 Only use this with accounts you own and control.
 
 1. Enable email-based Multi-Factor Authentication on your Riot account first
    at <https://account.riotgames.com/> (Security → Multi-factor authentication).
    Riot requires email 2FA before Riot Mobile can be activated.
-2. Install Chrome or Chromium if it is not already available, then open the
-   **Android** tab and choose **Add via Riot login**.
+2. Install Chrome, Edge, or Chromium if none is available, then open the
+   **Sign-in** tab and choose **Add with Riot login**.
 3. Sign in to Riot in the browser window that opens. The app checks email 2FA,
    activates Riot Mobile MFA, fetches the TOTP secret, verifies it when
    possible, saves the account and session in the encrypted vault, and registers
@@ -82,7 +98,7 @@ Only use this with accounts you own and control.
    choose **Sign in with QR**. The window hides briefly while it captures the
    screen, then returns with the account picker and confirmation prompt.
 
-Push approval and QR sign-in need an account added with **Add via Riot login**
+Push approval and QR sign-in need an account added with **Add with Riot login**
 (or a share code that carries a saved session). Accounts added manually with a
 secret only generate TOTP codes.
 
@@ -115,7 +131,7 @@ secret only generate TOTP codes.
   `RIOT2FA1-…` share codes to move accounts.
 - Recovery: if the vault cannot be loaded (locked, missing, or invalid key;
   tampered, corrupt, or unsupported file; invalid accounts), the app shows the
-  error, disables add/import/Android actions, and never overwrites the file. Use
+  error, disables add/import/sign-in actions, and never overwrites the file. Use
   **Try again** after unlocking or restoring the credential store. There is no
   password-based recovery key: if the credential-store key is lost, encrypted
   session data cannot be decrypted by the app. Accounts can be restored from
@@ -129,7 +145,7 @@ secret only generate TOTP codes.
 
 ## Network activity
 
-Account data stays local. Android features contact these services only for the
+Account data stays local. Sign-in features contact these services only for the
 actions you trigger:
 
 - `account.riotgames.com`, `auth.riotgames.com`, `api.account.riotgames.com`,
@@ -142,7 +158,7 @@ actions you trigger:
   place name; the prompt also offers a Google Maps link.
 - GitHub's release API once per desktop launch for update notices.
 - The default browser opens `https://account.riotgames.com/` from the official
-  phone app setup guide in the Android tab, map links from prompts, and the
+  phone app setup guide in the Sign-in tab, map links from prompts, and the
   fixed GitHub release page when you choose **View release**.
 
 Headless tooling runs and tests stay offline and make no network requests.
@@ -153,7 +169,7 @@ The repository root is a Cargo virtual workspace whose sole package is
 [`rune/`](rune/README.md), with binary target `riot2fa-rune`. Root Cargo
 commands build, run, and test the app.
 
-Additional build requirements for the Android tab: `protoc` (for
+Additional build requirements for the Sign-in tab: `protoc` (for
 `fcm-push-listener`), NASM (for vendored OpenSSL on Windows and `aws-lc-rs`),
 and a C toolchain. Optionally place Riot's Firebase API key in `.fcm_api_key`
 at the repository root (gitignored) or export `RIOT2FA_FCM_API_KEY`; without it
@@ -167,11 +183,19 @@ cargo build --release
 cargo test
 ```
 
-On Windows the built binary is `target\release\riot2fa-rune.exe`.
+On Windows the built binary is `target\release\riot2fa-rune.exe`. To package it
+as an installer, install Rune's packager at the revision pinned in
+`rune/Cargo.toml`, then bundle the built binary:
+
+```sh
+cargo install --locked --git https://github.com/anomalyco/rune --rev <rev> rune-cli
+rune bundle --manifest-path rune/Cargo.toml --target x86_64-pc-windows-msvc \
+  --bin-path target/release/riot2fa-rune.exe --format win-setup --out-dir dist
+```
 
 At runtime the desktop app needs a persistent system credential store for the
 vault key and, on Linux, a Secret Service provider over D-Bus plus a
-StatusNotifierItem tray host for tray behavior; login needs Chrome or Chromium,
+StatusNotifierItem tray host for tray behavior; login needs Chrome, Edge, or Chromium,
 and push approval needs the Firebase key baked in at build time. See
 [`rune/README.md`](rune/README.md) for headless scenes, scripts, control keys,
 tests, and limitations.
@@ -180,6 +204,7 @@ tests, and limitations.
 
 CI is configured to build and test on Linux, Windows, and macOS, installing
 NASM and `protoc` for the FCM/native dependencies. The release workflow builds
-the Windows x86_64 release binary (`riot2fa-rune.exe`), passes the
-`RIOT2FA_FCM_API_KEY` repository secret for push support, and publishes that
-binary on `v*` tags; manual runs upload the build artifact without publishing.
+the Windows x86_64 release binary, passes the `RIOT2FA_FCM_API_KEY` repository
+secret for push support, packages the installer, checks that it installs and
+uninstalls, and publishes the installer and the portable binary on `v*` tags;
+manual runs upload the build artifacts without publishing.

@@ -40,6 +40,16 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 openssl = { version = "0.10", features = ["vendored"] }
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "d721db38fc29469ce1c6eaba7b48a0f3915fdb3a", default-features = false, features = ["win-install", "local-tx"] }
+
+[build-dependencies]
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "d721db38fc29469ce1c6eaba7b48a0f3915fdb3a", default-features = false, features = ["win-resources"] }
 
 [dev-dependencies]
 qrcode = { version = "0.14", default-features = false }
+
+[package.metadata.rune.bundle]
+name = "Riot 2FA"
+id = "com.riot2fa.rune"
+publisher = "aarsh21"
+icon = "assets/icon.ico"

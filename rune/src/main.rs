@@ -7,6 +7,8 @@ mod login;
 mod mobile;
 mod qr;
 mod riot_api;
+#[cfg(any(windows, debug_assertions))]
+mod setup;
 mod totp;
 mod tray;
 mod ui;
@@ -52,6 +54,8 @@ fn app_spec(headless: bool) -> AppSpec<ui::State> {
 }
 
 fn main() {
+    #[cfg(any(windows, debug_assertions))]
+    setup::run_if_asked();
     rune::set_app_id(APP_ID);
     let headless = rune::is_headless();
     if !headless && !rune::single_instance(APP_ID) {

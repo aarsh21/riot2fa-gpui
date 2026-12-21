@@ -2506,6 +2506,7 @@ dependencies = [
  "rune",
  "rune-kit",
  "rune-theme-opencode",
+ "rune-update",
  "semver",
  "serde",
  "serde_json",
@@ -3034,6 +3035,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-sha"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=d721db38fc29469ce1c6eaba7b48a0f3915fdb3a#d721db38fc29469ce1c6eaba7b48a0f3915fdb3a"
+
+[[package]]
 name = "rune-shape"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=d721db38fc29469ce1c6eaba7b48a0f3915fdb3a#d721db38fc29469ce1c6eaba7b48a0f3915fdb3a"
@@ -3224,6 +3230,20 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=d721db38fc29469ce1c6eaba7b48a0f3915fdb3a#d721db38fc29469ce1c6eaba7b48a0f3915fdb3a"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "rune-update"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=d721db38fc29469ce1c6eaba7b48a0f3915fdb3a#d721db38fc29469ce1c6eaba7b48a0f3915fdb3a"
+dependencies = [
+ "libc",
+ "rune-core",
+ "rune-deflate",
+ "rune-json",
+ "rune-objc",
+ "rune-sha",
+ "rune-win32",
 ]
 
 [[package]]
