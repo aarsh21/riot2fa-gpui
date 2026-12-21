@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "riot2fa-rune"
-version = "2.1.8"
+version = "2.2.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",

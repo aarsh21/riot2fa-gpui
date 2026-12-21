@@ -1,6 +1,6 @@
 [package]
 name = "riot2fa-rune"
-version = "2.1.8"
+version = "2.2.0"
 edition = "2021"
 description = "Riot 2FA — a local desktop authenticator built with Rune"
 license = "MIT"
