@@ -6,6 +6,7 @@ use crate::totp;
 use crate::vault::{self, Account};
 
 use super::style::RIOT_ACCOUNT_URL;
+use super::update::UpdateState;
 
 const TOAST_MS: u64 = 2_600;
 const COPY_FEEDBACK_MS: u64 = 1_800;
@@ -133,6 +134,7 @@ pub struct State {
     pub secret_copy_error: Option<String>,
     pub share_copy_error: Option<String>,
     pub clock: Clock,
+    pub update: UpdateState,
 
     pub manual_name: TextEdit,
     pub manual_secret: TextEdit,
@@ -152,6 +154,7 @@ impl State {
     pub fn load() -> Self {
         let mut state = Self::fresh();
         state.start_load(false);
+        state.update.start_for_desktop();
         state
     }
 
@@ -174,6 +177,7 @@ impl State {
             secret_copy_error: None,
             share_copy_error: None,
             clock: Clock::now(),
+            update: UpdateState::default(),
             manual_name: TextEdit::default(),
             manual_secret: TextEdit::default(),
             manual_name_error: None,
@@ -890,6 +894,7 @@ fn secret_copy_error(context: &str, reason: &str) -> String {
 }
 
 pub fn setup(state: &mut State, waker: Waker) {
+    state.update.set_waker(waker.clone());
     state.storage.set_waker(waker);
 }
 
@@ -897,9 +902,10 @@ pub fn poll(state: &mut State, _clock: f64, tx: &mut Tx) -> bool {
     let storage_changed = state.resolve_storage();
     let transient_expired = state.refresh_clock_and_expire();
     let copy_changed = state.resolve_pending_secret_copy();
+    let update_changed = state.update.poll();
     #[cfg(test)]
     if state.clock_frozen {
-        return storage_changed || copy_changed;
+        return storage_changed || copy_changed || update_changed;
     }
     let countdown = state.shows_countdown();
     if countdown {
@@ -909,7 +915,7 @@ pub fn poll(state: &mut State, _clock: f64, tx: &mut Tx) -> bool {
         if let Some(wait) = state.next_transient_wait() {
             tx.wake_after(wait);
         }
-        storage_changed || transient_expired || copy_changed
+        storage_changed || transient_expired || copy_changed || update_changed
     }
 }
 

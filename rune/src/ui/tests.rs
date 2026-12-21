@@ -18,6 +18,7 @@ use crate::vault::{self, Account};
 
 use super::state::{poll, Clock, Modal, State, Tab, ToastKind};
 use super::style::{group_seed, RIOT_ACCOUNT_URL};
+use super::update::RELEASES_URL;
 
 const WINDOW: (f32, f32) = (600.0, 660.0);
 const DT: f64 = 1.0 / 60.0;
@@ -1153,4 +1154,57 @@ fn row_menu_secret_copy_uses_secret_clipboard_and_reports_failure() {
     assert_eq!(toast.kind, ToastKind::Success);
     assert!(toast.text.contains("Secret copied"));
     assert!(toast.text.contains("30 s"));
+}
+
+#[test]
+fn release_notice_offers_fixed_release_link_only_when_available() {
+    let mut rt = runtime(demo_state());
+    assert!(rt.find("release-notice").is_none());
+    assert!(rt.state.update.available().is_none());
+
+    rt.update(|s, _| s.update.preview("2.2.0"));
+    rt.frame(0.0);
+    assert!(rt.find("release-notice").is_some());
+    let texts = all_text(&rt);
+    assert!(texts.contains("Riot 2FA 2.2.0 is available"));
+    assert!(texts.contains(env!("CARGO_PKG_VERSION")));
+    assert!(texts.contains("never downloads or installs updates"));
+
+    click(&mut rt, "open-release-page");
+    assert_eq!(
+        rt.take_url_requests(),
+        vec![RELEASES_URL.to_string()],
+        "the notice opens only the fixed official release link"
+    );
+    assert!(rt.take_copy_request().is_none());
+    assert!(
+        !rt.take_url_requests()
+            .iter()
+            .any(|url| url.contains("download") || url.contains("setup")),
+        "no download or installer URL is offered"
+    );
+    assert!(rt.state.update.available().is_some());
+}
+
+#[test]
+fn headless_startup_never_starts_release_check() {
+    let spec = crate::app_spec(true);
+    let state = (spec.init)();
+    assert!(state.update.available().is_none());
+
+    let mut rt = rune::App::new(crate::app_spec(true))
+        .headless_runtime(WINDOW, Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.state.update.available().is_none());
+    assert!(rt.find("release-notice").is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_builds_never_start_release_checks_on_load() {
+    let _sandbox = Sandbox::new();
+    let mut rt = runtime(State::load());
+    wait_for_load(&mut rt);
+    assert!(rt.state.update.available().is_none());
+    assert!(rt.find("release-notice").is_none());
 }

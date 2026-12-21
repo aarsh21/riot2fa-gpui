@@ -2,6 +2,7 @@ mod dialogs;
 mod scenes;
 pub mod state;
 pub mod style;
+mod update;
 mod view;
 
 #[cfg(test)]

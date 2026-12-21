@@ -10,6 +10,7 @@ use crate::vault::Account;
 
 use super::dialogs;
 use super::state::{open_riot_account, State, Tab};
+use super::update::open_release_page;
 use super::style::{
     self, APP_SUBTITLE, APP_TITLE, BODY, CODE, PAGE_TITLE, RIOT_ACCOUNT_URL, ROW_NAME, SECRET_MONO,
     SECTION, SMALL, STEP_NUMBER, STEP_TITLE, TIMER,
@@ -30,7 +31,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         Tab::Mobile => mobile_page(k),
     };
 
-    let body = col()
+    let mut body = col()
         .key("app")
         .w_full()
         .h_full()
@@ -40,8 +41,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .pb(16.0)
         .gap(14.0)
         .child(header(k))
-        .child(nav(state, k))
-        .child(page);
+        .child(nav(state, k));
+    if let Some(notice) = release_notice(state, k) {
+        body = body.child(notice);
+    }
+    let body = body.child(page);
 
     dialogs::mount(state, k, &mut layers);
     if let Some(toast) = dialogs::toast_layer(state, k) {
@@ -108,11 +112,40 @@ fn nav(state: &State, k: &Kit) -> El {
         .key("view-tabs")
 }
 
+fn release_notice(state: &State, k: &Kit) -> Option<El> {
+    let version = state.update.available()?;
+    let button = Button::new("View release")
+        .variant(ButtonVariant::Neutral)
+        .icon(&ic::ARROW_UP_RIGHT)
+        .control_size(ControlSize::Small)
+        .press_on_return(true)
+        .on_press(open_release_page)
+        .build(k)
+        .key("open-release-page");
+    Some(
+        Callout::new()
+            .variant(CalloutVariant::Info)
+            .title(format!("Riot 2FA {version} is available"))
+            .description(format!(
+                "You're on {}. Opens the official GitHub release page in your browser; Riot 2FA never downloads or installs updates.",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .trailing(button)
+            .build(k)
+            .key("release-notice"),
+    )
+}
+
 fn accounts_page(state: &State, k: &Kit, layers: &mut Vec<El>, window_h: f32) -> El {
     let ready = state.storage_ready();
     let loading = state.is_loading();
     let populated = ready && !state.accounts.is_empty();
-    let max_card_h = (window_h - 204.0).max(140.0);
+    let notice_space = if state.update.available().is_some() {
+        96.0
+    } else {
+        0.0
+    };
+    let max_card_h = (window_h - 204.0 - notice_space).max(140.0);
 
     let (count_label, subtitle, subtitle_color) = if loading {
         (

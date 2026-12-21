@@ -140,4 +140,8 @@ pub const SCENES: &[Scene] = &[
         );
     }),
     ("many-accounts", |s| *s = synthetic(9)),
+    ("update-available", |s| {
+        *s = synthetic(3);
+        s.update.preview("2.2.0");
+    }),
 ];
