@@ -153,7 +153,7 @@ fn test_credentials() -> &'static Credentials {
     TEST_CREDENTIALS.get_or_init(Credentials::memory)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn clear_test_credentials() {
     let _ = test_credentials().delete(CREDENTIAL_SERVICE);
 }

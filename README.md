@@ -1,68 +1,125 @@
-# Riot 2FA (Rust + GPUI)
+# Riot 2FA
 
-A Rust/GPUI rewrite of [Askin242/RiotGames-Mobile-2FA-Bypass](https://github.com/Askin242/RiotGames-Mobile-2FA-Bypass):
-a desktop authenticator that shows live Riot Mobile 2FA codes for several Riot accounts.
+Riot 2FA is a local desktop authenticator for Riot accounts, built with
+[Rune](https://github.com/anomalyco/rune). It is the default application in this
+repository and lives in the sole workspace package under [`rune/`](rune/README.md).
 
 ## What it does
 
-- Lists every saved account with its live 6-digit code (HMAC-SHA256, 30 s), a countdown and a progress bar.
-- Hides codes until you hover a card; click a code to copy it.
-- Per-account menu: View Seed, Copy Seed, Share Account, Remove (with confirmation).
-- **Add manually**: account name plus a base32 secret or an `otpauth://` link.
-- **Import**: paste a `RIOT2FA1-…` share code.
-- **Add via Riot login**: opens a Chromium window (over CDP), waits for you to sign in, then
-  enables Riot Mobile MFA and registers this app as the push device.
-- **Push login approval**: listens on Firebase Cloud Messaging as the Riot Mobile app; a new login
-  attempt raises an Allow / Refuse prompt with the attempt's account, location and time.
-- **QR code sign-in**: captures a QR code off the screen, lets you pick which saved account to use,
-  then approves the sign-in with that account's session.
-- **Auto-update**: checks GitHub releases on launch and offers to download a newer version.
-- **Single instance**: a second launch focuses the running window instead of opening another.
+- Lists saved accounts with live 6-digit HMAC-SHA256 TOTP codes, a countdown,
+  and a 30-second progress bar.
+- Masks codes until you reveal them; copy actions verify clipboard results
+  before reporting success, and secrets use bounded auto-clearing clipboard
+  writes.
+- Adds accounts manually from a Base32 secret or `otpauth://totp` link, imports
+  `RIOT2FA1-…` share codes, exports share codes with an explicit warning, and
+  requires confirmation before removing an account.
+- Encrypts saved accounts with AES-256-GCM in
+  `<platform config dir>/Riot2FA-Rune/accounts.json`, using a random key kept in
+  the system credential store (macOS Keychain, Windows Credential Manager, or
+  Linux Secret Service over D-Bus). Only an existing plaintext Rune vault is
+  migrated automatically; the previous app's `Riot2FA/accounts.json` is never
+  read or changed.
+- Includes native tray controls (Show, Hide, Quit) and closes the window to the
+  tray while a tray host is shown. If no tray host is available, closing quits
+  instead of hiding the app where it cannot be reopened.
+- Includes a **Riot Mobile** tab that links to the Riot Account page and
+  explains the official phone-only handoff.
+- Checks GitHub once per desktop launch for the latest stable release. The
+  check sends no account data, fails silently when offline, and only offers a
+  **View release** link to the official GitHub release page; it never downloads
+  or installs updates. Headless runs make no release check and stay offline.
 
-## Compatible with the Python app
+## Storage, keyring, and recovery
 
-- Same data file: `%APPDATA%\Riot2FA\accounts.json` on Windows (`~/.config/Riot2FA/` on Linux),
-  so accounts you already added in the Python app show up here. Fields this version does not use
-  (`sso`, `sso_expires`, `access_token`, …) are kept when it saves.
-- Same share-code format, so codes work in both directions.
+- Vault path: `<platform config dir>/Riot2FA-Rune/accounts.json`. On Linux that
+  is `$XDG_CONFIG_HOME/Riot2FA-Rune/accounts.json`, falling back to
+  `~/.config/Riot2FA-Rune/accounts.json`.
+- Accounts are encrypted with AES-256-GCM. Only `name` and `seed` are stored
+  inside the ciphertext; the file contains format metadata, a random nonce, and
+  ciphertext. Writes are atomic, and on Unix the directory is `0700` and the
+  file is `0600`.
+- The 32-byte vault key is stored in the system credential store under service
+  `com.riot2fa.rune.vault` and account `vault-key-v1`. Desktop use requires a
+  persistent, unlocked keyring: macOS Keychain, Windows Credential Manager, or a
+  Linux Secret Service provider over the D-Bus session bus (GNOME Keyring,
+  KWallet, KeePassXC, and similar). Ephemeral stores and
+  `RUNE_CREDENTIALS=memory` are refused.
+- On first load of an existing plaintext Rune vault, the app validates the
+  accounts, gets or creates the keyring key, and atomically replaces the file
+  with the encrypted vault. If keyring access, key creation, encryption, or
+  writing fails, the original file is left unchanged. Automatic migration
+  applies only to the Rune vault file; the previous GPUI/Python
+  `Riot2FA/accounts.json` is never read, imported, migrated, or modified.
+- Recovery: if the vault cannot be loaded (locked, missing, or invalid key;
+  tampered, corrupt, or unsupported file; invalid accounts), the app shows the
+  error, disables add/import, and never overwrites the file. Unlock or restore
+  the system credential store and use **Try again**. There is no password-based
+  recovery key: if the credential-store key is lost, the encrypted file cannot
+  be decrypted by the app. Accounts can be restored from previously exported
+  `RIOT2FA1-…` share codes into a fresh vault by closing the app, moving the
+  unreadable `accounts.json` aside, restarting, and importing the codes. Failed
+  saves leave the vault file and the in-memory list unchanged.
 
-## Stealth login
+## Riot Mobile setup (phone only)
 
-The original uses Patchright (a stealth Playwright fork) to get the Riot sign-in page past hCaptcha's
-bot detection. This port reproduces the part that actually matters — **CDP- and flag-level
-fingerprinting**, not JS fingerprint spoofing (see `src/login.rs`):
+Desktop TOTP codes and Riot Mobile are separate. The Riot Mobile tab does not
+activate, enroll, or approve anything on your behalf. Use Riot's official phone
+app:
 
-- It **never sends `Runtime.enable`**, the single biggest CDP tell and the one Patchright is built to
-  hide. chromiumoxide only enables the Runtime domain when you call `page.evaluate`; the login flow
-  uses `addScriptToEvaluateOnNewDocument` and cookie reads only.
-- It drops the automation launch flags (`--enable-automation`, …) and adds
-  `--disable-blink-features=AutomationControlled`, so `navigator.webdriver` reports `false` natively.
-- It sends no viewport emulation (`Emulation.setDeviceMetricsOverride`) and keeps the browser's real,
-  current User-Agent.
+1. Open <https://account.riotgames.com/> in your default browser and sign in.
+2. Enable email-based multi-factor authentication first; Riot requires this
+   before Riot Mobile can be activated.
+3. Install the official Riot Mobile app on your phone and sign in with the same
+   Riot account.
+4. On the Riot Account page, find Riot Mobile under Multi-factor authentication
+   and choose **Activate**.
+5. Scan the QR code shown by Riot with the official Riot Mobile app on your
+   phone. The phone becomes your authenticator for sign-in approvals.
 
-Verified against [bot.sannysoft.com](https://bot.sannysoft.com): every detection row passes —
-WebDriver *missing (passed)*, Chrome *present*, plugins present, real Chrome UA. hCaptcha can still
-present an interactive challenge, which the user solves in the window; full end-to-end confirmation
-needs a real Riot account.
+Riot 2FA never reads Riot Mobile's QR code or enrolls on your behalf. It has no
+Riot authentication automation, session access, private API calls, phone
+emulation, push listener, QR capture, QR approval, or bypass. Account data stays
+local and is never synced. The only browser actions are opening the Riot
+Account page in your default browser and opening the fixed GitHub release page
+when you choose **View release**. For desktop codes, add a compatible Base32
+secret or `otpauth://totp` link manually under Codes.
 
-## Caveats
+## Build and run
 
-- **No system tray.** GPUI has no tray support, so the app has no tray icon or minimise-to-tray;
-  closing the window quits. Everything else (background push listening while the window is open,
-  single instance, auto-update) works.
-
-## Download
-
-Prebuilt **Windows** binaries are on the [Releases](https://github.com/aarsh21/riot2fa-gpui/releases)
-page (`riot2fa-windows-x86_64.exe`, built on CI). Linux and macOS: build from source below.
-
-## Build
+The repository root is a Cargo virtual workspace whose sole package is
+[`rune/`](rune/README.md), with binary target `riot2fa-rune`. Root Cargo
+commands build, run, and test the app.
 
 ```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo run --release
 cargo build --release
-./target/release/riot2fa      # riot2fa.exe on Windows
-cargo test                    # TOTP, storage and share-code tests
+./target/release/riot2fa-rune
+cargo test
 ```
 
-GPUI is pinned to Zed tag `v1.31.0`. On Linux, `gpui_platform` needs its `wayland`/`x11` features
-(set in `Cargo.toml`); without them the window opens but never draws.
+On Windows the built binary is `target\release\riot2fa-rune.exe`.
+
+The first build fetches the pinned Rune revision and crates; `Cargo.lock` is
+committed at the repository root. Runtime needs a persistent system credential
+store for the vault key and, on Linux, a Secret Service provider over D-Bus plus
+a StatusNotifierItem tray host for tray behavior; see
+[`rune/README.md`](rune/README.md) for details. The GitHub release check is
+optional at runtime and silently does nothing when offline.
+
+For headless scenes, scripts, keyboard shortcuts, control keys, storage details,
+tests, and limitations, see [`rune/README.md`](rune/README.md).
+
+## Platforms and CI
+
+CI is configured to build and test on Linux, Windows, and macOS. The release
+workflow builds the Windows x86_64 release binary (`riot2fa-rune.exe`); pushes
+of `v*` tags publish that binary to a GitHub Release, while manual runs upload
+the build artifact without publishing.
+
+The Linux release build has been run on an isolated X11 display. Native macOS
+and Windows desktop runs have not been exercised in this environment. The
+Linux-gated platform-config UI tests are Linux-only because they redirect
+`XDG_CONFIG_HOME`; the other tests run on macOS and Windows as well, except for
+one Unix-only vault permission test.

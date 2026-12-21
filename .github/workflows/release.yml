@@ -1,10 +1,9 @@
 name: Release
 
-# Build the Windows binary on a Windows runner (it can't be cross-compiled from
-# Linux) and attach it to the GitHub release for the pushed tag.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -24,54 +23,86 @@ jobs:
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
-      # Same native-build tools as CI: NASM for vendored OpenSSL / aws-lc-rs,
-      # protoc for fcm-push-listener's prost-build. The runner ships Perl,
-      # CMake, and MSVC.
-      - name: Install NASM
-        uses: ilammy/setup-nasm@v1
-
-      - name: Install protoc
-        uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
-      # The Firebase push key is baked in from a repo secret so the released
-      # .exe has working push approval out of the box (the same public key the
-      # Riot Mobile APK and the original app ship). Absent, the build still
-      # succeeds and only push approval is inert.
       - name: Build (release)
-        env:
-          RIOT2FA_FCM_API_KEY: ${{ secrets.RIOT2FA_FCM_API_KEY }}
         run: cargo build --release --locked
 
       - name: Name the binary
-        run: Copy-Item target/release/riot2fa.exe riot2fa-windows-x86_64.exe
+        run: Copy-Item target/release/riot2fa-rune.exe riot2fa-rune-windows-x86_64.exe
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: riot2fa-rune-windows-x86_64
+          path: riot2fa-rune-windows-x86_64.exe
+          if-no-files-found: error
 
       - name: Publish to the release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: riot2fa-windows-x86_64.exe
+          files: riot2fa-rune-windows-x86_64.exe
           fail_on_unmatched_files: true
           body: |
-            Windows build of the Rust + GPUI Riot multi-account 2FA app.
+            Windows build of the Riot 2FA desktop authenticator built with Rune.
 
             ## Download
 
-            `riot2fa-windows-x86_64.exe` — standalone Windows x86_64 build. No
-            runtime dependencies: OpenSSL is statically linked. Download and run
-            it; Windows SmartScreen may warn because the binary is unsigned.
+            `riot2fa-rune-windows-x86_64.exe`: Windows x86_64 release build.
+            Download and run it; Windows SmartScreen may warn because the binary
+            is unsigned.
 
             ## What's in this build
 
-            - Live Riot Mobile 2FA codes, hover to reveal, click to copy.
-            - Add an account manually, by `RIOT2FA1-` share code, or by signing
-              in to Riot in a browser (real Chromium over CDP with
-              Patchright-style stealth).
-            - Push login approval over FCM and QR-code sign-in.
-            - Auto-update, single-instance focus, Python-app-compatible storage.
+            - Local Riot account TOTP codes (HMAC-SHA256, 6 digits, 30 seconds)
+              with masked reveal, verified copy, and auto-clearing secret
+              clipboard writes.
+            - Manual Base32/otpauth account add, `RIOT2FA1-...` share-code
+              import and export with explicit warnings, and confirmed removal.
+            - AES-256-GCM encrypted vault in
+              `<platform config dir>/Riot2FA-Rune/accounts.json`, with the
+              32-byte key stored in the system credential store (Windows
+              Credential Manager on Windows, Keychain on macOS, or Secret
+              Service over D-Bus on Linux). A persistent, unlocked credential
+              store is required; ephemeral stores and `RUNE_CREDENTIALS=memory`
+              are refused. The app never overwrites a vault it cannot decrypt.
+            - Automatic migration of only an existing plaintext Rune vault on
+              load; if keyring access, key creation, encryption, or writing
+              fails, the original file is left unchanged. The previous
+              GPUI/Python `Riot2FA/accounts.json` file is never read, imported,
+              migrated, or modified; move accounts with `RIOT2FA1-...` share
+              codes.
+            - Recovery: unlock or restore the system credential store and use
+              Try again. There is no password-based recovery key; if the key is
+              lost, restore accounts from previously exported share codes into a
+              fresh vault after moving the unreadable file aside. Failed saves
+              leave the vault and in-memory list unchanged.
+            - Native tray controls (Show, Hide, Quit): closing the window closes
+              it to the tray while a tray host is shown. If no tray host is
+              available, closing quits instead of hiding the app where it cannot
+              be reopened; if the host disappears, the window is shown again.
+              Hiding re-masks revealed codes and closes secret/share dialogs.
+            - Once-per-desktop-launch check of the latest stable GitHub release.
+              It sends no account data, fails silently offline, and only offers
+              a View release link to the official GitHub release page; it never
+              downloads or installs updates. Headless runs are offline.
+            - A Riot Mobile setup guide for the official phone-only handoff:
+              enable email MFA first, install and sign in to the official Riot
+              Mobile app on your phone with the same Riot account, choose
+              Activate next to Riot Mobile, and scan the QR code with the
+              official phone app. Desktop TOTP codes are separate; this app does
+              not enroll, access sessions, call private APIs, emulate a phone,
+              receive push requests, capture or approve QR sign-ins, or bypass
+              anything. Account data stays local; the only browser actions are
+              opening the Riot Account page and, on View release, the fixed
+              GitHub release page.
 
-            Built on `windows-latest` by the release workflow. Linux users:
+            ## Platform status
+
+            Built on `windows-latest` by the release workflow. The Linux release
+            build has been run on an isolated X11 display; native macOS and
+            Windows desktop runs have not been exercised in the maintainer's
+            environment. Linux and macOS build from source with
             `cargo build --release` (see the README).

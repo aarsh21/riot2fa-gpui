@@ -6,7 +6,9 @@ use std::fs;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use std::time::Instant;
+use std::time::Duration;
 
 use rune::clipboard::MemoryClipboard;
 use rune::{CopyError, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, Tx};
@@ -111,6 +113,7 @@ fn clipboard_text(board: &MemoryClipboard) -> Option<String> {
     board.text().map(|text| text.to_string())
 }
 
+#[cfg(target_os = "linux")]
 fn input_is_secure(rt: &Runtime<State>, key: &str) -> bool {
     let elements = rt.elements();
     let Some(container) = elements.iter().find(|e| e.key.as_deref() == Some(key)) else {
@@ -128,6 +131,7 @@ fn frames(rt: &mut Runtime<State>, count: usize) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for(rt: &mut Runtime<State>, mut done: impl FnMut(&State) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -141,6 +145,7 @@ fn wait_for(rt: &mut Runtime<State>, mut done: impl FnMut(&State) -> bool) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for_load(rt: &mut Runtime<State>) {
     wait_for(rt, |state| !state.is_loading());
 }
@@ -150,6 +155,7 @@ fn click(rt: &mut Runtime<State>, key: &str) {
     frames(rt, 3);
 }
 
+#[cfg(target_os = "linux")]
 fn paste(rt: &mut Runtime<State>, text: &str) {
     rt.paste(text);
     frames(rt, 3);

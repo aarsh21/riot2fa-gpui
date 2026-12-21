@@ -151,6 +151,7 @@ pub struct State {
 }
 
 impl State {
+    #[cfg(any(not(test), target_os = "linux"))]
     pub fn load() -> Self {
         let mut state = Self::fresh();
         state.start_load(false);

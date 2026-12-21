@@ -10,8 +10,6 @@ publish = false
 name = "riot2fa-rune"
 path = "src/main.rs"
 
-[workspace]
-
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "d721db38fc29469ce1c6eaba7b48a0f3915fdb3a", default-features = true }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "d721db38fc29469ce1c6eaba7b48a0f3915fdb3a", default-features = false, features = ["menu"] }
@@ -30,6 +28,3 @@ url = "2"
 tempfile = "3"
 semver = "1"
 ureq = { version = "=3.5.0", default-features = false, features = ["rustls"] }
-
-[profile.dev]
-debug = 0
