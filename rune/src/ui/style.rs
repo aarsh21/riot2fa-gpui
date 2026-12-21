@@ -1,4 +1,3 @@
-
 use rune::{Color, El, Icon, Shadow, TextStyle};
 use rune_kit::Kit;
 
@@ -34,10 +33,16 @@ pub const CODE_BOX: TextStyle = TextStyle::new(12.0, 450.0).mono().lh(18.0).trac
 pub const STEP_NUMBER: TextStyle = TextStyle::new(11.0, 600.0).lh(14.0).tracking(0.02);
 pub const STEP_TITLE: TextStyle = TextStyle::new(13.5, 540.0).lh(19.0).tracking(-0.05);
 
-pub static PHONE: Icon = Icon {
-    name: "device-phone",
+pub static ANDROID: Icon = Icon {
+    name: "android",
     view: 20.0,
-    body: r#"<rect x="5.5" y="2.25" width="9" height="15.5" rx="2" stroke="currentColor"/><path d="M8.75 15.25H11.25" stroke="currentColor" stroke-linecap="round"/>"#,
+    body: r#"<path d="M6.2 8.2H13.8V13.2C13.8 14.5 12.7 15.5 11.4 15.5H8.6C7.3 15.5 6.2 14.5 6.2 13.2V8.2Z" stroke="currentColor"/><path d="M6.2 8.2C6.2 6 8 4.3 10 4.3C12 4.3 13.8 6 13.8 8.2" stroke="currentColor"/><path d="M8.2 3.2L7.2 4.6M11.8 3.2L12.8 4.6" stroke="currentColor" stroke-linecap="round"/><circle cx="8.4" cy="9.8" r="0.8" fill="currentColor"/><circle cx="11.6" cy="9.8" r="0.8" fill="currentColor"/>"#,
+};
+
+pub static QR_SCAN: Icon = Icon {
+    name: "qr-scan",
+    view: 20.0,
+    body: r#"<path d="M3 6.5V4.5C3 3.7 3.7 3 4.5 3H6.5M13.5 3H15.5C16.3 3 17 3.7 17 4.5V6.5M17 13.5V15.5C17 16.3 16.3 17 15.5 17H13.5M6.5 17H4.5C3.7 17 3 16.3 3 15.5V13.5" stroke="currentColor" stroke-linecap="round"/><rect x="6.5" y="6.5" width="7" height="7" rx="1" stroke="currentColor"/><path d="M8.5 8.5H11.5V11.5H8.5Z" fill="currentColor"/>"#,
 };
 
 pub fn inset_ring(k: &Kit) -> Shadow {

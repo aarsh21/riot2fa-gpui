@@ -1,4 +1,3 @@
-
 use std::cmp::Ordering;
 use std::time::Duration;
 
@@ -40,8 +39,7 @@ impl UpdateState {
         }
         self.started = true;
         self.release.request_opt((), |_| {
-            fetch_latest_json()
-                .and_then(|body| evaluate_release(env!("CARGO_PKG_VERSION"), &body))
+            fetch_latest_json().and_then(|body| evaluate_release(env!("CARGO_PKG_VERSION"), &body))
         });
     }
 
@@ -148,31 +146,19 @@ mod tests {
             evaluate_release("2.1.8+local", r#"{"tag_name":"v2.1.8+remote"}"#),
             None
         );
-        assert_eq!(
-            evaluate_release("2.1.8", r#"{"tag_name":"v2.1.8"}"#),
-            None
-        );
-        assert_eq!(
-            evaluate_release("2.1.8", r#"{"tag_name":"v2.1.7"}"#),
-            None
-        );
+        assert_eq!(evaluate_release("2.1.8", r#"{"tag_name":"v2.1.8"}"#), None);
+        assert_eq!(evaluate_release("2.1.8", r#"{"tag_name":"v2.1.7"}"#), None);
         assert_eq!(
             evaluate_release("2.1.8", r#"{"tag_name":"v2.1.8.1"}"#),
             None
         );
-        assert_eq!(
-            evaluate_release("2.1.8", r#"{"tag_name":"2.1"}"#),
-            None
-        );
+        assert_eq!(evaluate_release("2.1.8", r#"{"tag_name":"2.1"}"#), None);
     }
 
     #[test]
     fn only_newer_stable_release_is_offered() {
         let newer = r#"{"tag_name":"v2.2.0","draft":false,"prerelease":false,"html_url":"https://evil.example/download","assets":[{"browser_download_url":"https://evil.example/setup.exe"}]}"#;
-        assert_eq!(
-            evaluate_release("2.1.8", newer).as_deref(),
-            Some("2.2.0")
-        );
+        assert_eq!(evaluate_release("2.1.8", newer).as_deref(), Some("2.2.0"));
         assert_eq!(
             evaluate_release("2.1.8", r#"{"tag_name":"v2.2.0","draft":true}"#),
             None
@@ -224,9 +210,7 @@ mod tests {
         state.set_waker(std::sync::Arc::new(move || {
             signal.store(true, std::sync::atomic::Ordering::SeqCst);
         }));
-        state
-            .release
-            .request_opt((), |_| Some("2.2.0".to_string()));
+        state.release.request_opt((), |_| Some("2.2.0".to_string()));
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !woke.load(std::sync::atomic::Ordering::SeqCst) {
             assert!(std::time::Instant::now() < deadline);

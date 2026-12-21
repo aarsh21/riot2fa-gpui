@@ -1,20 +1,21 @@
 use rune::{col, el, icon, row, text, Align, Cx, El, ScrollSpec, TextStyle, Tx};
 use rune_kit::{
-    Button, ButtonVariant, Callout, CalloutVariant, ControlSize, IconButton, IconButtonVariant,
-    Kit, Menu, MenuItem, SegmentedControl,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, CalloutVariant, ControlSize, IconButton,
+    IconButtonVariant, Kit, Menu, MenuItem, SegmentedControl,
 };
 use rune_theme_opencode::icons as ic;
 
+use crate::fcm::FcmStatus;
 use crate::totp;
 use crate::vault::Account;
 
 use super::dialogs;
 use super::state::{open_riot_account, State, Tab};
-use super::update::open_release_page;
 use super::style::{
     self, APP_SUBTITLE, APP_TITLE, BODY, CODE, PAGE_TITLE, RIOT_ACCOUNT_URL, ROW_NAME, SECRET_MONO,
     SECTION, SMALL, STEP_NUMBER, STEP_TITLE, TIMER,
 };
+use super::update::open_release_page;
 
 const ROW_HEIGHT: f32 = 88.0;
 const MASKED_CODE: &str = "••• •••";
@@ -28,7 +29,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 
     let page = match state.tab {
         Tab::Accounts => accounts_page(state, k, &mut layers, window_h),
-        Tab::Mobile => mobile_page(k),
+        Tab::Android => android_page(state, k),
     };
 
     let mut body = col()
@@ -67,7 +68,7 @@ fn header(k: &Kit) -> El {
         .box_shadow(style::inset_ring(k))
         .child(el().size(6.0, 6.0).radius(3.0).fill(k.c.success.icon))
         .child(
-            text("Local only")
+            text("Local vault")
                 .font(TextStyle::new(11.0, 520.0).lh(16.0).tracking(0.03))
                 .color(k.c.text_muted),
         );
@@ -100,13 +101,13 @@ fn header(k: &Kit) -> El {
 }
 
 fn nav(state: &State, k: &Kit) -> El {
-    SegmentedControl::new(&["Codes", "Riot Mobile"], Some(state.tab.index()))
-        .icons(&[Some(&ic::SHIELD), Some(&style::PHONE)])
+    SegmentedControl::new(&["Codes", "Android"], Some(state.tab.index()))
+        .icons(&[Some(&ic::SHIELD), Some(&style::ANDROID)])
         .as_tabs()
         .width(None)
         .label("Views")
         .segment_key(0, "tab-codes")
-        .segment_key(1, "tab-riot-mobile")
+        .segment_key(1, "tab-android")
         .on_pick(|s: &mut State, index, _| s.pick_tab(index))
         .build(k)
         .key("view-tabs")
@@ -444,6 +445,30 @@ fn load_error_state(error: &str, k: &Kit) -> El {
         )
 }
 
+fn account_avatar(account: &Account, k: &Kit) -> El {
+    let initial = account
+        .name
+        .trim()
+        .chars()
+        .find(|c| !c.is_whitespace())
+        .and_then(|c| c.to_uppercase().next())
+        .unwrap_or('?');
+    el().size(32.0, 32.0)
+        .radius(8.0)
+        .fill(rune_kit::over(
+            k.alpha(style::brand_red(), 0.15),
+            k.c.layer_01,
+        ))
+        .box_shadow(style::inset_ring(k))
+        .center()
+        .child(
+            text(initial.to_string())
+                .font(TextStyle::new(13.0, 620.0).lh(16.0))
+                .color(k.c.text_base),
+        )
+        .a11y_hidden()
+}
+
 fn account_row(
     state: &State,
     index: usize,
@@ -472,28 +497,7 @@ fn account_row(
     };
     let copied = state.copied_feedback(&account.seed);
 
-    let initial = account
-        .name
-        .trim()
-        .chars()
-        .find(|c| !c.is_whitespace())
-        .and_then(|c| c.to_uppercase().next())
-        .unwrap_or('?');
-    let avatar = el()
-        .size(32.0, 32.0)
-        .radius(8.0)
-        .fill(rune_kit::over(
-            k.alpha(style::brand_red(), 0.15),
-            k.c.layer_01,
-        ))
-        .box_shadow(style::inset_ring(k))
-        .center()
-        .child(
-            text(initial.to_string())
-                .font(TextStyle::new(13.0, 620.0).lh(16.0))
-                .color(k.c.text_base),
-        )
-        .a11y_hidden();
+    let avatar = account_avatar(account, k);
 
     let identity = col()
         .grow(1.0)
@@ -667,74 +671,41 @@ fn account_row(
         .child(actions)
 }
 
-fn mobile_page(k: &Kit) -> El {
+fn android_phone_guide(k: &Kit) -> El {
     let header = row()
-        .key("mobile-header")
+        .key("android-phone-header")
         .w_full()
-        .gap(8.0)
+        .px(16.0)
+        .py(14.0)
+        .gap(12.0)
         .center_y()
         .child(
             col()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .gap(2.0)
+                .gap(3.0)
                 .items_start()
-                .child(text("Riot Mobile setup").font(SECTION).color(k.c.text_base))
                 .child(
-                    text("Use Riot's official phone app for sign-in approvals.")
+                    text("Official phone app setup")
+                        .font(SECTION)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text("Prefer Riot's official Riot Mobile app? Follow these steps on your phone. The controls above emulate the same app on this PC.")
                         .font(SMALL)
                         .color(k.c.text_muted)
-                        .truncate(),
+                        .wrap()
+                        .w_full(),
                 ),
         )
         .child(
-            row()
-                .h(24.0)
-                .px(9.0)
-                .gap(6.0)
-                .center_y()
-                .radius(12.0)
-                .fill(k.c.layer_01)
-                .box_shadow(style::inset_ring(k))
-                .child(icon(&style::PHONE, 13.0).color(k.c.icon_muted))
-                .child(
-                    text("Official app")
-                        .font(TextStyle::new(11.0, 520.0).lh(16.0).tracking(0.03))
-                        .color(k.c.text_muted),
-                ),
+            Badge::new("Optional")
+                .variant(BadgeVariant::Neutral)
+                .build(k)
+                .key("android-phone-badge"),
         );
 
-    let content = col()
-        .key("mobile-content")
-        .w_full()
-        .gap(12.0)
-        .pb(4.0)
-        .child(steps_card(k))
-        .child(boundary_callout(k))
-        .child(local_note(k));
-
-    let scroller = col()
-        .key("mobile-scroll")
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .child(content);
-
-    col()
-        .key("mobile-page")
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .gap(10.0)
-        .child(header)
-        .child(scroller)
-}
-
-fn steps_card(k: &Kit) -> El {
     let open_button = Button::new("Open Riot Account")
         .variant(ButtonVariant::Submit)
         .icon(&ic::GLOBE)
@@ -783,10 +754,13 @@ fn steps_card(k: &Kit) -> El {
         ),
     ];
 
-    let mut card = style::card(k).key("mobile-steps");
+    let mut card = style::card(k)
+        .key("android-phone-guide")
+        .child(header)
+        .child(style::divider(k).key("android-phone-divider"));
     for (index, (number, title, body, action)) in steps.into_iter().enumerate() {
         if index > 0 {
-            card = card.child(style::divider(k).key(format!("mobile-step-divider-{index}")));
+            card = card.child(style::divider(k).key(format!("android-phone-step-divider-{index}")));
         }
         let mut copy = col()
             .grow(1.0)
@@ -813,7 +787,7 @@ fn steps_card(k: &Kit) -> El {
             .a11y_hidden();
         card = card.child(
             row()
-                .key(format!("mobile-step-{number}"))
+                .key(format!("android-phone-step-{number}"))
                 .w_full()
                 .px(16.0)
                 .py(13.0)
@@ -826,30 +800,377 @@ fn steps_card(k: &Kit) -> El {
     card
 }
 
-fn boundary_callout(k: &Kit) -> El {
+fn android_status_badge(state: &State, k: &Kit) -> El {
+    let (label, variant, dot) = match &state.fcm_status {
+        FcmStatus::Ready => ("Push ready", BadgeVariant::Success, k.c.success.icon),
+        FcmStatus::Starting => ("Connecting…", BadgeVariant::Warning, k.c.warning.icon),
+        FcmStatus::Unavailable(_) => ("Push unavailable", BadgeVariant::Danger, k.c.danger.icon),
+    };
+    Badge::new(label)
+        .variant(variant)
+        .leading(el().size(6.0, 6.0).radius(3.0).fill(dot))
+        .role(Some("status"))
+        .build(k)
+        .key("android-listener-badge")
+}
+
+fn android_page(state: &State, k: &Kit) -> El {
+    let header = row()
+        .key("android-header")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .items_start()
+                .child(
+                    text("Riot Mobile on desktop")
+                        .font(SECTION)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text("Emulates the Riot Mobile app for push approvals and QR sign-in.")
+                        .font(SMALL)
+                        .color(k.c.text_muted)
+                        .truncate(),
+                ),
+        )
+        .child(android_status_badge(state, k));
+
+    let content = col()
+        .key("android-content")
+        .w_full()
+        .gap(12.0)
+        .pb(4.0)
+        .child(android_actions_card(state, k))
+        .child(android_push_card(state, k))
+        .child(android_accounts_card(state, k))
+        .child(android_notice(k))
+        .child(android_phone_guide(k));
+
+    let scroller = col()
+        .key("android-scroll")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(content);
+
+    col()
+        .key("android-page")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .gap(10.0)
+        .child(header)
+        .child(scroller)
+}
+
+fn android_actions_card(state: &State, k: &Kit) -> El {
+    let busy = state.login_busy || state.qr_busy;
+    let disabled = !state.storage_ready() || busy;
+    let add = Button::new("Add via Riot login")
+        .variant(ButtonVariant::Submit)
+        .icon(&ic::GLOBE)
+        .control_size(ControlSize::Large)
+        .press_on_return(true)
+        .disabled(disabled)
+        .on_press(|state: &mut State| state.start_login())
+        .build(k)
+        .key("android-add-login");
+    let scan = Button::new(if state.qr_busy {
+        "Scanning screen…"
+    } else {
+        "Sign in with QR"
+    })
+    .variant(ButtonVariant::Neutral)
+    .icon(&style::QR_SCAN)
+    .control_size(ControlSize::Large)
+    .press_on_return(true)
+    .disabled(disabled)
+    .on_press(|state: &mut State| state.start_qr_scan())
+    .build(k)
+    .key("android-scan-qr");
+
+    let mut body = col()
+        .w_full()
+        .px(16.0)
+        .py(14.0)
+        .gap(10.0)
+        .items_start()
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&style::ANDROID, 16.0).color(k.c.icon_muted))
+                .child(
+                    text("Add or sign in")
+                        .font(SECTION)
+                        .color(k.c.text_base),
+                ),
+        )
+        .child(
+            text("Add an account through Riot's login to enable Riot Mobile MFA and fetch its TOTP secret. Riot requires email-based 2FA to be enabled on the account first.")
+                .font(BODY)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        )
+        .child(row().gap(8.0).center_y().child(add).child(scan));
+
+    if state.is_loading() {
+        body = body.child(
+            text("Loading your accounts…")
+                .font(SMALL)
+                .color(k.c.text_muted),
+        );
+    } else if state.load_error.is_some() {
+        body = body.child(
+            Callout::new()
+                .variant(CalloutVariant::Danger)
+                .title("Accounts couldn't be loaded")
+                .description("Riot login and QR sign-in are disabled until the saved vault loads.")
+                .build(k)
+                .key("android-load-error"),
+        );
+    }
+
+    style::card(k).key("android-actions-card").child(body)
+}
+
+fn android_push_card(state: &State, k: &Kit) -> El {
+    let (status_title, status_detail, tone) = match &state.fcm_status {
+        FcmStatus::Ready => (
+            "Push listener connected",
+            "Riot 2FA is listening for login attempts on this device.",
+            k.c.success.icon,
+        ),
+        FcmStatus::Starting => (
+            "Connecting to the push service…",
+            "Registering this device with Riot's Firebase push service.",
+            k.c.warning.icon,
+        ),
+        FcmStatus::Unavailable(reason) => (
+            "Push approval is unavailable",
+            reason.as_str(),
+            k.c.danger.icon,
+        ),
+    };
+    style::card(k)
+        .key("android-push-card")
+        .child(
+            col()
+                .w_full()
+                .px(16.0)
+                .py(14.0)
+                .gap(8.0)
+                .items_start()
+                .child(
+                    text("Login approvals")
+                        .font(SECTION)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text("Keep Riot 2FA running, even in the tray. When someone signs in to an account with Riot Mobile set up, an Allow / Refuse prompt appears here.")
+                        .font(BODY)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                )
+                .child(
+                    row()
+                        .key("android-listener-status")
+                        .w_full()
+                        .gap(8.0)
+                        .items_start()
+                        .child(el().size(8.0, 8.0).radius(4.0).fill(tone).mt(4.0))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .items_start()
+                                .child(
+                                    text(status_title)
+                                        .font(k.ty.small_medium.lh(16.0))
+                                        .color(k.c.text_base),
+                                )
+                                .child(
+                                    text(status_detail.to_string())
+                                        .font(SMALL)
+                                        .color(k.c.text_muted)
+                                        .wrap()
+                                        .w_full(),
+                                ),
+                        ),
+                ),
+        )
+}
+
+fn android_accounts_card(state: &State, k: &Kit) -> El {
+    let total = state.accounts.len();
+    let ready_count = state
+        .accounts
+        .iter()
+        .filter(|account| account.has_sso())
+        .count();
+    let summary = if !state.storage_ready() || total == 0 {
+        String::new()
+    } else {
+        format!("{ready_count} of {total} with a saved Riot session")
+    };
+
+    let mut header = row()
+        .w_full()
+        .px(16.0)
+        .pt(12.0)
+        .pb(10.0)
+        .gap(8.0)
+        .center_y()
+        .child(text("Android accounts").font(SECTION).color(k.c.text_base));
+    if !summary.is_empty() {
+        header = header.child(text(summary).font(SMALL).color(k.c.text_muted).truncate());
+    }
+
+    let mut inner = col().w_full().gap(0.0).child(header);
+
+    if state.is_loading() {
+        inner = inner.child(style::divider(k)).child(
+            row()
+                .key("android-accounts-loading")
+                .w_full()
+                .px(16.0)
+                .py(16.0)
+                .child(text("Loading accounts…").font(BODY).color(k.c.text_muted)),
+        );
+    } else if state.load_error.is_some() {
+        inner = inner.child(style::divider(k)).child(
+            col()
+                .key("android-accounts-error")
+                .w_full()
+                .px(16.0)
+                .py(16.0)
+                .gap(3.0)
+                .items_start()
+                .child(
+                    text("Accounts couldn't be loaded")
+                        .font(BODY)
+                        .color(k.c.danger.fg),
+                )
+                .child(
+                    text("Use Try again on the Codes tab to unlock your vault.")
+                        .font(SMALL)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                ),
+        );
+    } else if state.accounts.is_empty() {
+        inner = inner.child(style::divider(k)).child(
+            col()
+                .key("android-accounts-empty")
+                .w_full()
+                .px(16.0)
+                .py(18.0)
+                .gap(4.0)
+                .items_center()
+                .child(
+                    text("No accounts yet")
+                        .font(TextStyle::new(13.0, 540.0).lh(18.0))
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text("Add one with Add via Riot login, or import a share code from the Codes tab.")
+                        .font(SMALL)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .align(Align::Center)
+                        .w_full(),
+                ),
+        );
+    } else {
+        let mut list = col().key("android-accounts-list").w_full();
+        for (index, account) in state.accounts.iter().enumerate() {
+            if index == 0 {
+                list = list.child(style::divider(k));
+            } else {
+                list =
+                    list.child(style::divider(k).key(format!("android-account-divider-{index}")));
+            }
+            let has_session = account.has_sso();
+            let (badge_label, badge_variant, note) = match (has_session, account.puuid.is_some()) {
+                (true, true) => (
+                    "Android ready",
+                    BadgeVariant::Success,
+                    "Riot session saved for push approvals and QR sign-in.",
+                ),
+                (true, false) => (
+                    "QR only",
+                    BadgeVariant::Warning,
+                    "No account id saved; add via Riot login to receive push approvals.",
+                ),
+                (false, _) => (
+                    "Codes only",
+                    BadgeVariant::Neutral,
+                    "Add via Riot login for push approvals and QR sign-in.",
+                ),
+            };
+            let badge = Badge::new(badge_label)
+                .variant(badge_variant)
+                .build(k)
+                .key(format!("android-account-status-{index}"));
+            let row = row()
+                .key(format!("android-account-row-{index}"))
+                .w_full()
+                .px(16.0)
+                .py(10.0)
+                .gap(10.0)
+                .center_y()
+                .child(account_avatar(account, k))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .items_start()
+                        .child(
+                            text(account.name.clone())
+                                .key(format!("android-account-name-{index}"))
+                                .font(TextStyle::new(13.0, 540.0).lh(18.0))
+                                .color(k.c.text_base)
+                                .truncate(),
+                        )
+                        .child(
+                            text(note)
+                                .key(format!("android-account-note-{index}"))
+                                .font(SMALL)
+                                .color(k.c.text_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(badge);
+            list = list.child(row);
+        }
+        inner = inner.child(list);
+    }
+
+    style::card(k).key("android-accounts-card").child(inner)
+}
+
+fn android_notice(k: &Kit) -> El {
     Callout::new()
         .variant(CalloutVariant::Info)
         .icon(&ic::SHIELD)
-        .title("Desktop codes and Riot Mobile are separate")
-        .description("This app only generates local TOTP codes from secrets you enter yourself. It does not enroll with Riot, access your account or sessions, call private APIs, emulate a phone, receive push requests, or approve QR sign-ins.")
+        .title("Only use accounts you own")
+        .description("Riot login opens a separate browser window; this app never sees your password. Saved codes and sessions stay in your encrypted local vault. Login prompts with coordinates use OpenStreetMap to resolve a place name.")
         .build(k)
-        .key("mobile-boundary")
-}
-
-fn local_note(k: &Kit) -> El {
-    row()
-        .key("mobile-local-note")
-        .w_full()
-        .gap(8.0)
-        .items_start()
-        .child(icon(&ic::LOCK, 14.0).color(k.c.icon_muted).mt(1.0))
-        .child(
-            text("Want desktop codes too? Add a compatible Base32 secret or otpauth://totp link manually under Codes. Riot 2FA never reads Riot Mobile's QR code or enrolls on your behalf.")
-                .font(SMALL)
-                .color(k.c.text_muted)
-                .wrap()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        )
+        .key("android-notice")
 }

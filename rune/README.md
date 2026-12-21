@@ -17,25 +17,61 @@ every form and confirmation, and a compact card of account rows.
   only the code; secrets stay masked in the list.
 - Copy code recomputes the current 6-digit code from wall-clock time at click,
   uses Rune's `copy_then` confirmation, and only then shows the row's check mark
-  and success toast. If the clipboard rejects the write, an error toast appears
-  and the code stays masked; reveal it with the eye button or retry Copy code.
+  and success toast.
 - Copy secret (row menu and secret dialog) and Copy code (share dialog) use
-  Rune's secret clipboard write (`copy_secret`): plain text only, excluded from
-  clipboard histories where supported, and cleared automatically after 30
+  Rune's secret clipboard write (`copy_secret`), cleared automatically after 30
   seconds while unchanged. Success is acknowledged only when Rune reports the
-  clipboard holding the value. On failure or a 5-second no-response timeout the
-  dialog stays open with an inline error, the secret or share code remains
-  visible but is not selectable, and Copy can be retried.
+  clipboard holding the value.
 - Each row's `…` menu offers View secret, Copy secret, Share account, and Remove
   account.
 - Add account accepts a display name and a hidden Base32 secret **or** a
   compatible `otpauth://totp` link (SHA-256, 6 digits, 30 seconds).
-- Import share code accepts a local `RIOT2FA1-…` code. The input is a secure
-  field, so pasted share codes stay masked and never appear in reflected UI
-  text. Share account exports one and displays an explicit warning that anyone
-  with the code can generate the account's 2FA codes.
+- Import share code accepts a local `RIOT2FA1-…` code. Share codes carry `name`,
+  `seed`, and when present `puuid`, `sso`, and `access_token` (never
+  `sso_expires`), matching the Python app's format. Importing a share with a
+  saved session re-registers push approval for this device in the background.
 - Remove account always requires confirmation. Failed removals keep both the
   account and the dialog open with the storage error.
+- The **Android** tab emulates Riot Mobile on this PC:
+  - **Add via Riot login** opens a separate headful Chromium window using
+    `chromiumoxide` with stealth launch flags and no `Runtime.enable`/viewport
+    emulation, waits for the Riot account login cookies, checks that email-based
+    MFA is enabled, calls Riot's `riotmobile/enable` endpoint for the TOTP
+    secret, verifies it when possible, mints an access token from the saved SSO
+    cookies, and registers this PC's FCM token with Riot MPS. It requires system
+    Chrome or Chromium (`/usr/bin/chromium`, `/usr/bin/google-chrome`,
+    `/usr/bin/chromium-browser`, `/snap/bin/chromium`, or macOS app paths; set
+    `RIOT2FA_CHROME` to override). hCaptcha may still ask for an interactive
+    challenge in the browser.
+  - **Push login approvals** run an FCM listener in a background thread using
+    `fcm-push-listener` (Android GCM check-in, Firebase installation, FCM v1
+    registration, MCS listener, Web Push decryption, heartbeat acknowledgements,
+    reconnect, and persistent-ID seeding). The Firebase API key is read at build
+    time by `rune/build.rs` from `RIOT2FA_FCM_API_KEY` or the repository-root
+    `.fcm_api_key` file. Without a key the listener reports push approval
+    unavailable while codes and QR sign-in still work.
+  - Incoming login-attempt pushes are checked against stored account `puuid`s,
+    dropped when older than 180 seconds or duplicated, and queued. Prompts show
+    the Riot ID, local time, and location (reverse geocoded via OpenStreetMap
+    Nominatim when coordinates are present, with a Google Maps link). Allow and
+    Refuse respond with the current TOTP signed by the account seed. Prompts
+    open even when the window is hidden to the tray.
+  - **QR sign-in** checks for a Riot-login account, hides the window briefly,
+    captures all displays, decodes any QR code on screen with `rqrr`, restores
+    the window, lets you pick an account (duplicate names include a puuid tail),
+    fetches the sign-in details from Riot, confirms the location/time, and
+    approves with the account's saved Riot session. Rotated SSO cookies and
+    minted access tokens are saved to the encrypted vault before confirmation.
+  - The Android page shows the push listener status badge, Android-ready
+    account rows, and an info notice. Login, QR scan, approval, geocoding, and
+    reverse-geocoding network work run through `rune::Latest` jobs and wake
+    `poll` through the setup waker.
+- **Codes** and **Android** are the only tabs. The bottom of the **Android**
+  page includes the official phone app setup guide: open
+  `https://account.riotgames.com/` in the default browser, enable email MFA
+  first, install and sign in to the official Riot Mobile app on your phone,
+  choose **Activate**, and scan the QR code with the phone app. The controls
+  above emulate the same app on this PC.
 - Encrypts the vault with AES-256-GCM using a random key stored in the system
   credential store, requires a persistent unlocked keyring, and migrates only an
   existing plaintext Rune vault on load. The previous app's data file is never
@@ -43,21 +79,15 @@ every form and confirmation, and a compact card of account rows.
 - Attaches native tray controls (Show, Hide, Quit) on desktop launches. Closing
   the window closes it to the tray while a tray host is shown; if no tray host
   is available, closing quits instead of hiding the app. Visibility changes
-  re-mask revealed codes and close secret/share dialogs.
+  re-mask revealed codes and close secret/share dialogs without discarding
+  queued push prompts.
 - Checks GitHub once per desktop launch for the latest stable release. The check
   sends no account data, fails silently offline, and only offers a **View
   release** link to the official GitHub release page; it never downloads or
   installs updates. Headless and test runs never start a check.
-- The **Riot Mobile** tab is a separate guidance view for the official
-  phone-only Riot Mobile handoff: it opens `https://account.riotgames.com/` in
-  the default browser and walks through enabling email MFA first, installing
-  and signing in to the official Riot Mobile app on your phone, choosing
-  **Activate** next to Riot Mobile, and scanning the QR code with the official
-  phone app. Desktop TOTP codes and Riot Mobile are separate. This desktop app
-  does not enroll, access sessions, call private APIs, emulate a phone, receive
-  push requests, capture or approve QR sign-ins, or offer a bypass.
 - Empty, load-error, and long account lists have dedicated layouts; long lists
-  and the Riot Mobile guide scroll with the mouse wheel, trackpad, or keyboard.
+  and the Android page (including the official phone guide) scroll with the
+  mouse wheel, trackpad, or keyboard.
 
 ## Build and launch
 
@@ -66,24 +96,25 @@ Requirements:
 - Rust toolchain and Cargo on `PATH` (`export PATH="$HOME/.cargo/bin:$PATH"` in
   this environment).
 - Network access on the first build so Cargo can fetch the pinned Rune revision
-  and crates. `Cargo.lock` is committed at the repository root. At runtime,
-  desktop launches make one optional GitHub release check per launch; offline
-  checks silently do nothing and headless runs make no network request.
+  and crates. `Cargo.lock` is committed at the repository root.
+- `protoc` and NASM plus a C toolchain for `fcm-push-listener`/`openssl`
+  (see `.github/workflows`). On Windows OpenSSL is vendored and statically
+  linked.
+- Optional `RIOT2FA_FCM_API_KEY` environment variable or `.fcm_api_key` file at
+  the repository root (gitignored) to bake Riot's Firebase API key into the
+  binary at build time. Without it, push approval is unavailable.
+- Chrome or Chromium for **Add via Riot login**, or `RIOT2FA_CHROME` pointing at
+  an executable.
 - A persistent, unlocked system credential store for the vault key: macOS
   Keychain, Windows Credential Manager, or a Linux Secret Service provider over
-  the D-Bus session bus (GNOME Keyring, KWallet, KeePassXC, and similar).
-  Ephemeral stores and `RUNE_CREDENTIALS=memory` are refused; without a usable
-  credential store the vault cannot be loaded or saved.
-- Linux GUI runtime libraries loaded by Rune: `libxkbcommon` and
-  `libwayland-client` (Arch: `libxkbcommon wayland`; Debian/Ubuntu:
-  `libxkbcommon0 libxkbcommon-x11-0 libwayland-client0`). X11 also needs its
-  usual runtime libraries. Headless snapshots need no display server.
-- Linux tray behavior needs a StatusNotifierItem host in the desktop session
-  (for example a panel tray or AppIndicator extension). Without a tray host the
-  app still runs, but closing the window quits instead of hiding.
+  the D-Bus session bus. Ephemeral stores and `RUNE_CREDENTIALS=memory` are
+  refused.
+- Linux GUI runtime libraries loaded by Rune, plus X11/Wayland screen-capture
+  access for QR sign-in (`xcap` captures monitors; Wayland desktops may show a
+  screenshot permission prompt or need a portal).
+- Linux tray behavior needs a StatusNotifierItem host in the desktop session.
 
-From the repository root, the default workspace commands build and run this
-package:
+From the repository root:
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -91,7 +122,7 @@ cargo build --release
 ./target/release/riot2fa-rune
 ```
 
-Or run it directly:
+Or run directly:
 
 ```sh
 cargo run --release
@@ -102,35 +133,30 @@ For a faster debug build use `cargo build` and run
 workspace `target/` directory unless `CARGO_TARGET_DIR` is set.
 
 Desktop launches use Rune's single-instance handoff (`com.riot2fa.rune`): a
-second launch brings the existing window forward instead of opening another
-copy. Desktop launches also attach a native tray with Show, Hide, and Quit
-actions. Closing the window closes it to the tray and keeps the app running
-while a tray host is shown; clicking the tray icon toggles the window, and
-hiding releases the GPU. If tray creation fails or no tray host is available,
-closing quits the app instead of hiding it with no way to reopen it; if the host
-disappears later, the window is shown again. The Hide menu action shows the
-window when no tray host is shown. Visibility changes re-mask revealed codes and
-close the secret/share dialogs. Headless tooling runs skip single-instance
-claiming and tray attachment, start from synthetic in-memory state, and never
-load or write the saved vault or credential store.
+second launch brings the existing window forward. Desktop launches attach a
+native tray with Show, Hide, and Quit actions. Headless tooling runs skip
+single-instance claiming and tray attachment, start from synthetic in-memory
+state, never start the FCM listener or network jobs, and never load or write the
+saved vault, FCM files, or credential store.
 
-## Release checks and browser actions
+## Android tab and network work
 
-Once per desktop launch, the app checks the GitHub API for the latest stable
-release at
-`https://api.github.com/repos/aarsh21/riot2fa-gpui/releases/latest`. The request
-uses a fixed HTTPS URL and sends no account data. Drafts, prereleases, and
-non-newer versions are ignored; a failed, invalid, or offline check silently
-offers nothing. When a newer stable version exists, an in-app notice shows the
-version and a **View release** button that opens
-`https://github.com/aarsh21/riot2fa-gpui/releases/latest` in the default
-browser (or shows a fallback toast with the URL if the browser cannot be
-opened). It never downloads or installs updates. Headless and test runs never
-start a release check and stay offline.
+Network and screen-capture work is disabled in `cfg(test)` builds and in Rune
+headless runs. In a desktop launch:
 
-Account data stays local and is never synced. The only browser actions are
-opening the Riot Account page from the Riot Mobile tab and opening the fixed
-GitHub release page from the release notice.
+- `fcm::start` spawns the listener thread in `State::load`; its status and
+  incoming pushes are drained in `poll`. Events wake the runtime through a
+  shared `Waker`.
+- Login, QR scanning, QR info/approval, MFA responses, push registration, and
+  reverse geocoding run on `Latest` slots set up in `setup`. All answer
+  handlers check the current modal/account before applying results.
+- Push prompts are queued while another modal is open and shown when it closes.
+  `AppHandle::open()` brings the window forward from hidden/tray state.
+- QR scanning sets a non-dismissible `Working` dialog, hides the main window,
+  waits 450 ms for compositing, captures the screens, then reopens the window.
+  Capture failures or a missing QR code turn into an error dialog.
+- Login cancellation sets an `AtomicBool` checked by the Chromium cookie poll
+  loop; closing the browser or timing out also dismisses the dialog cleanly.
 
 ## Storage, keyring, and recovery
 
@@ -139,7 +165,8 @@ GitHub release page from the release notice.
   `~/.config/Riot2FA-Rune/accounts.json`. It is separate from the previous
   app's `Riot2FA/accounts.json`.
 - Accounts are encrypted with AES-256-GCM (format `riot2fa-rune-vault`, version
-  1, algorithm `aes-256-gcm`). Only `name` and `seed` are stored inside the
+  1, algorithm `aes-256-gcm`). Each account stores `name`, `seed`, and optional
+  `puuid`, `sso` cookies, `sso_expires`, and `access_token` inside the
   ciphertext; the file contains format metadata, a random nonce, and ciphertext.
   Writes are atomic through a temporary file in the vault directory; on Unix the
   directory is `0700` and the file is `0600`, and existing permissions are
@@ -147,81 +174,67 @@ GitHub release page from the release notice.
 - The 32-byte vault key is randomly generated on first use and stored in the
   operating system credential store under service `com.riot2fa.rune.vault` and
   account `vault-key-v1`. Desktop use requires a persistent, unlocked system
-  credential store: macOS Keychain, Windows Credential Manager, or a Linux
-  Secret Service provider over the D-Bus session bus (GNOME Keyring, KWallet,
-  KeePassXC, and similar). The store may prompt to unlock. Ephemeral stores are
-  refused, including `RUNE_CREDENTIALS=memory`; if the credential store is
-  unavailable, locked, or denied, loading or saving fails and the existing vault
-  file is left unchanged.
+  credential store; ephemeral stores are refused.
+- FCM device credentials live in `Riot2FA-Rune/fcm_credentials.json` and
+  acknowledged push IDs in `Riot2FA-Rune/fcm_persistent_ids.json`. They are
+  written atomically through the same writer with `0700` directory and `0600`
+  file permissions on Unix. They contain the FCM device keys/token and are never
+  printed or shown in the UI.
 - Automatic migration applies only to the Rune vault file. On load, an existing
-  plaintext Rune array (`[{"name":...,"seed":...}]`) is validated, encrypted
-  with the credential-store key (created if needed), and atomically replaces the
-  original. If keyring access, key creation, encryption, or writing fails, the
-  original plaintext file is left unchanged and the error is shown. The previous
-  GPUI/Python `Riot2FA/accounts.json` is never read, imported, migrated, or
-  modified; move accounts manually with `RIOT2FA1-…` share codes or re-add
-  their secrets.
+  plaintext Rune array is validated, encrypted with the credential-store key
+  (created if needed), and atomically replaced. If keyring access, key creation,
+  encryption, or writing fails, the original plaintext file is left unchanged.
+  The previous GPUI/Python `Riot2FA/accounts.json` is never read, imported,
+  migrated, or modified.
 - Recovery: if the vault cannot be loaded (missing, locked, or invalid key;
   tampered, corrupted, or unsupported file; invalid accounts), the app shows the
-  error, disables add/import, and never writes until **Try again** succeeds.
-  Unlock or restore the system credential store, then try again. There is no
-  password-based recovery key: if the credential-store key is lost, the
-  encrypted file cannot be decrypted by the app. Accounts can be recovered from
-  previously exported `RIOT2FA1-…` share codes into a fresh vault by closing the
-  app, moving the unreadable `accounts.json` aside, restarting, and importing
-  the codes. A failed save leaves the in-memory list untouched, keeps the form
-  or confirmation open with the error, and leaves the vault file unchanged.
+  error, disables add/import/Android actions, and never writes until **Try
+  again** succeeds. There is no password-based recovery key: if the
+  credential-store key is lost, the encrypted file cannot be decrypted by the
+  app. Accounts can be restored from previously exported `RIOT2FA1-…` share
+  codes into a fresh vault after moving the unreadable file aside.
 - Every headless tooling run (including an omitted `--scene` and the `default`
-  scene) starts from a synthetic in-memory empty state, makes no release check,
-  attaches no tray, and never loads or writes the saved vault or credential
-  store; demo scenes are registered only for headless runs. A desktop launch
-  registers no scenes and uses `State::load()` with real vault persistence;
-  synthetic state keeps its `in_memory` guard, so it can never save over the
-  real file. In-memory mutations (including confirming a removal) and retry
-  clicks never read or write the vault.
+  scene) starts from a synthetic in-memory empty state, makes no network
+  request, attaches no tray, and never loads or writes the saved vault or FCM
+  files. A desktop launch registers no scenes and uses `State::load()` with real
+  vault persistence; synthetic state keeps its `in_memory` guard.
 - In test builds, vault access uses an in-memory credential store and both
-  app-spec initializers return synthetic empty state, so even a missed
-  `.with_state` cannot read the real platform credential store or vault.
+  app-spec initializers return synthetic empty state, so tests never touch the
+  real platform credential store, vault, or network. Background session updates
+  from injected jobs use the same pending-save machinery and rollback rules as
+  user edits.
 - Clipboard operations are verified through Rune's `copy_then` / `SecretCopy`
   results rather than assumed. Secret and share-code writes use `copy_secret`
   with a 30-second clear deadline; an unresolved write times out after 5
-  seconds, is cancelled, and surfaces an error. Any newer copy supersedes an
-  unfinished one without announcing stale success.
-- `rune/src/main.rs` declares the local `totp` module from
-  `rune/src/totp.rs` and reuses `totp::totp_sha256_at` and `totp::PERIOD`
-  instead of duplicating TOTP logic.
-  `Clock::now` samples the wall clock once and derives unix seconds, subseconds,
-  countdown, and progress from that single sample; Copy code resamples the wall
-  clock at click time.
+  seconds, is cancelled, and surfaces an error.
 
 ## Keyboard and pointer
 
 | Action | Control |
 | --- | --- |
 | Move focus / activate | `Tab` / `Shift+Tab`, then `Enter` or `Space` on focused controls |
-| Close dialog or menu | `Esc` |
+| Close dialog or menu | `Esc` (blocked while a push response, QR approval, or scan is busy; cancels browser login) |
 | Add account | `Ctrl+N` / `⌘N` |
 | Import share code | `Ctrl+I` / `⌘I` |
 | Show Codes tab | `Ctrl+1` / `⌘1` |
-| Show Riot Mobile tab | `Ctrl+2` / `⌘2` |
+| Show Android tab | `Ctrl+2` / `⌘2` |
 | Submit forms | `Enter` in either text field or on a dialog button |
-| Scroll account list or setup guide | Mouse wheel / trackpad over the region |
+| Scroll account list or Android page | Mouse wheel / trackpad over the region |
 
-Shortcuts are ignored while a modal dialog is open so typing is never
-intercepted. The account list uses Rune's vertical scroll viewport; the Riot
-Mobile guide is also a scroll viewport.
+Shortcuts are ignored while a modal dialog is open. The account list uses
+Rune's vertical scroll viewport; the Android page (including the official phone
+guide at the bottom) is also a scroll viewport.
 
 ## Headless usage
 
 Build once, then use the debug binary. Rune's agent tooling (`--snap`,
-`--script`, `--tree`, `--list-scenes`, …) is available in debug/dev builds;
-the release binary is the windowed app without the headless CLI.
+`--script`, `--tree`, `--list-scenes`, …) is available in debug/dev builds; the
+release binary is the windowed app without the headless CLI.
 
 **Always give headless runs an isolated, absolute `XDG_CONFIG_HOME`.** Headless
-runs already start from in-memory synthetic state, make no release check, attach
-no tray, and never read or write the saved vault or credential store, and demo
-scenes are registered only in headless mode; isolation is an extra guard that
-keeps the real config untouched even if a headless command is mistyped.
+runs already start from in-memory synthetic state, make no network requests,
+attach no tray, never start the FCM listener, and never read or write the saved
+vault, FCM files, or credential store.
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -231,12 +244,13 @@ BIN=./target/debug/riot2fa-rune
 
 $BIN --list-scenes
 $BIN --scene accounts --snap target/accounts.png
-$BIN --scene copy-feedback --snap target/copy-feedback.png
-$BIN --scene share-dialog --at 0.5 --snap target/share-dialog.png
-$BIN --scene mobile --snap target/mobile.png
+$BIN --scene android --snap target/android.png
+$BIN --scene android-push --at 0.5 --snap target/android-push.png
+$BIN --scene android-qr-confirm --at 0.5 --snap target/qr-confirm.png
+$BIN --scene android-error --at 0.5 --snap target/android-error.png
 $BIN --scene update-available --snap target/update-available.png
 $BIN --scene accounts --script rune/scripts/remove-demo.json --at 1.6 --snap target/remove-demo.png
-$BIN --scene accounts --script rune/scripts/mobile-scroll.json --at 1.6 --snap target/mobile-bottom.png
+$BIN --scene accounts --script rune/scripts/android-scroll.json --at 1.6 --snap target/android-bottom.png
 $BIN --scene accounts --tree target/accounts-tree.json
 ```
 
@@ -246,8 +260,8 @@ scripts are plain Rune headless input scripts:
 - `rune/scripts/remove-demo.json` opens the first account's menu, chooses
   **Remove account**, and confirms removal. On the synthetic `accounts` scene
   this only edits memory.
-- `rune/scripts/mobile-scroll.json` switches to the Riot Mobile tab and scrolls
-  to the separation notice and local-backup note.
+- `rune/scripts/android-scroll.json` switches to the Android tab and scrolls
+  down to the official phone app setup guide.
 
 ### Scenes
 
@@ -269,7 +283,14 @@ scripts are plain Rune headless input scripts:
 | `share-copy-error` | Export code with a clipboard rejection error; code stays visible |
 | `remove-dialog` | Confirmation before removing an account |
 | `remove-error` | Confirmation with a failed-save rollback message |
-| `mobile` | Riot Mobile setup guide, top |
+| `android` | Android tab with controls, push status, Android-ready accounts, and the official phone guide below |
+| `android-empty` | Android tab with no accounts |
+| `android-push` | Push login approval prompt with location/map and Allow/Refuse |
+| `android-qr-pick` | QR account picker with two Android-ready accounts |
+| `android-qr-confirm` | QR sign-in confirmation with account, location/time, Allow/Cancel |
+| `android-login-busy` | Browser login in progress dialog with Cancel |
+| `android-info` | Success info dialog after a Riot login add |
+| `android-error` | Error dialog with expanded server details and Copy details |
 | `load-error` | Protected load-failure state with retry |
 | `many-accounts` | Nine synthetic accounts in a scrolling list |
 | `update-available` | Synthetic accounts with a newer stable release notice and **View release** button |
@@ -281,7 +302,7 @@ Use these with `rt.click("…")`, headless `{"type": "tap", "key": "…"}`, or
 
 | Area | Keys |
 | --- | --- |
-| Shell | `app`, `app-header`, `app-title`, `local-only-badge`, `view-tabs`, `tab-codes`, `tab-riot-mobile` |
+| Shell | `app`, `app-header`, `app-title`, `local-only-badge`, `view-tabs`, `tab-codes`, `tab-android` |
 | Accounts page | `accounts-page`, `accounts-toolbar`, `accounts-card`, `accounts-scroll`, `accounts-list`, `accounts-empty`, `accounts-load-error`, `load-error-detail`, `retry-load`, `accounts-footer` |
 | Toolbar / empty actions | `open-import`, `open-manual` (the same keys whether buttons sit in the toolbar or empty state) |
 | Account row `i` | `account-row-{i}`, `account-name-{i}`, `account-secret-mask-{i}`, `row-code-{i}`, `row-progress-{i}`, `row-timer-{i}`, `row-reveal-{i}`, `row-copy-{i}`, `account-menu-{i}`, `account-actions-{i}` |
@@ -291,7 +312,14 @@ Use these with `rt.click("…")`, headless `{"type": "tap", "key": "…"}`, or
 | Secret dialog | `view-secret-dialog`, `secret-label`, `secret-value`, `secret-warning`, `secret-copy-error`, `secret-close`, `secret-copy` |
 | Share dialog | `share-account-dialog`, `share-warning`, `share-code-value`, `share-copy-error`, `share-close`, `share-copy` |
 | Remove dialog | `confirm-remove-dialog`, `remove-warning`, `remove-save-error`, `remove-cancel`, `remove-submit` |
-| Riot Mobile tab | `mobile-page`, `mobile-header`, `mobile-scroll`, `mobile-content`, `mobile-steps`, `mobile-step-1` … `mobile-step-5`, `open-riot-account`, `mobile-boundary`, `mobile-local-note` |
+| Android tab | `android-page`, `android-header`, `android-scroll`, `android-content`, `android-actions-card`, `android-add-login`, `android-scan-qr`, `android-load-error`, `android-push-card`, `android-listener-status`, `android-listener-badge`, `android-accounts-card`, `android-accounts-loading`, `android-accounts-error`, `android-accounts-empty`, `android-accounts-list`, `android-account-row-{i}`, `android-account-name-{i}`, `android-account-note-{i}`, `android-account-status-{i}`, `android-account-divider-{i}`, `android-notice`, `android-phone-guide`, `android-phone-header`, `android-phone-badge`, `android-phone-divider`, `android-phone-step-1` … `android-phone-step-5`, `android-phone-step-divider-{i}`, `open-riot-account` |
+| Login busy dialog | `login-busy-dialog`, `login-busy-message`, `login-busy-note`, `login-cancel` |
+| Working dialog | `working-dialog`, `working-message` |
+| Push prompt | `mfa-prompt-dialog`, `mfa-who`, `mfa-location`, `mfa-map`, `mfa-time`, `mfa-status`, `mfa-refuse`, `mfa-allow` |
+| QR picker | `qr-pick-dialog`, `qr-pick-list`, `qr-pick-{account_index}`, `qr-pick-cancel` |
+| QR confirm | `qr-confirm-dialog`, `qr-confirm-name`, `qr-location`, `qr-map`, `qr-time`, `qr-status`, `qr-cancel`, `qr-allow` |
+| Info dialog | `info-dialog`, `info-message`, `info-close` |
+| Error dialog | `error-dialog`, `error-message`, `error-toggle-details`, `error-details`, `error-copy-details`, `error-close` |
 | Release notice | `release-notice`, `open-release-page` |
 | Feedback layer | `toast-layer`; the toast itself is role `status` or `alert`, keyed `toast-{deadline_ms}` so each new message remounts |
 
@@ -311,9 +339,13 @@ cargo test
 Use `cargo test --bin riot2fa-rune` to target only the binary test harness.
 
 The suite covers shared TOTP logic, vault validation/encryption/migration and
-keyring failure handling, tray behavior, release-check handling, and UI flows.
-Clipboard behavior is tested with Rune's `MemoryClipboard` and explicit
-`complete_copy` callbacks.
+keyring failure handling, share-code compatibility with the Python app including
+session fields, FCM push parsing/token wakeups, Chromium login cookie helpers,
+QR decoding, reverse-geocoding parsing, push staleness/geo formatting, tray
+behavior, release-check handling, Android state transitions (push queue, MFA
+responses, QR session refresh persistence, QR approval, push re-registration),
+and UI flows/dialog rendering. Clipboard behavior is tested with Rune's
+`MemoryClipboard` and explicit `complete_copy` callbacks.
 
 UI tests that exercise persistence, migration, load guards, rollback, and
 headless vault isolation write to a temporary vault and are gated to Linux,
@@ -321,22 +353,35 @@ where `XDG_CONFIG_HOME` redirects `dirs::config_dir()`, and take a test mutex.
 The remaining UI tests run everywhere on synthetic state. Vault tests use
 temporary files with an in-memory credential store; the permission test is
 Unix-only. In test builds, both app-spec initializers return synthetic empty
-state and vault access uses the in-memory credential store, so tests never touch
-the real platform vault or credential store. Native CI is configured to run the
-build and tests on Linux, Windows, and macOS.
+state and background network jobs are rejected, so tests never touch the real
+platform vault, credential store, FCM files, or network. Native CI is configured
+to build and test on Linux, Windows, and macOS with NASM and `protoc` installed.
 
-See [`../README.md`](../README.md) for the repository overview and Riot Mobile
-handoff.
+See [`../README.md`](../README.md) for the repository overview and Android quick
+start.
 
 ## Limitations
 
-- The Riot Mobile tab covers the official phone-only handoff only. Riot Mobile
-  is Riot's official phone app; desktop TOTP codes are separate. This package
-  has no Riot authentication automation, session access, private API calls,
-  bypass, mobile emulation, push listener, QR capture, or QR approval. Account
-  data stays local and is never synced; the only browser actions are opening
-  `https://account.riotgames.com/` in the default browser and opening the fixed
-  GitHub release page when you choose **View release**.
+- **Add via Riot login** requires Chrome or Chromium on the machine and still
+  depends on Riot's login page and hCaptcha; an interactive challenge may need
+  to be solved in the browser window. Chromium's CDP connection still exposes
+  some lesser signals beyond what this port hides.
+- Push approval needs a Firebase API key baked in at build time and a working
+  connection to Google/FCM. A build without `.fcm_api_key` or
+  `RIOT2FA_FCM_API_KEY` reports push approval unavailable; codes and QR sign-in
+  (for existing sessions) still work. Push registration retries every 15
+  seconds while unavailable and the listener reconnects every 5 seconds after a
+  drop.
+- QR sign-in scans the whole screen after briefly hiding the app window rather
+  than using a draggable reader overlay. It picks the first decodable QR on the
+  displays; Wayland desktops may require screenshot permission through the
+  compositor portal. A non-Riot QR or a blank screen shows an error.
+- Login location lookups send coordinates to OpenStreetMap Nominatim when a push
+  or QR confirm includes geolocation. Offline or failed lookups fall back to raw
+  coordinates; prompts remain usable.
+- Riot Mobile login flows and the underlying Riot endpoints are unofficial and
+  can change or reject requests at any time. Only use accounts you own and
+  control, and enable email-based MFA first.
 - TOTP compatibility is Riot's SHA-256, 6-digit, 30-second profile. `otpauth`
   secrets with another algorithm, digit count, or period are rejected by the
   vault.
@@ -344,21 +389,20 @@ handoff.
   `<platform config dir>/Riot2FA-Rune/accounts.json`. The previous GPUI/Python
   `Riot2FA/accounts.json` file is never read, migrated, or modified; use share
   codes to move accounts manually.
-- There is no password-based recovery key. The encrypted vault requires the key
-  in the system credential store; if that key is lost, restore accounts from
-  previously exported `RIOT2FA1-…` share codes into a fresh vault.
+- There is no password-based recovery key. The encrypted vault and Riot session
+  fields require the key in the system credential store; if that key is lost,
+  restore accounts from previously exported `RIOT2FA1-…` share codes into a
+  fresh vault.
 - The UI is intentionally dark and compact. The window starts at 600×660 with a
   520×480 minimum, and dialogs stay 480 points wide and fit their content up to
   the window height.
-- Release checks notify only: there is no auto-download, auto-install, login
-  automation, push prompts, or QR sign-in from the previous app. Tray integration
-  is included; closing to the tray depends on a tray host and falls back to
-  quitting when none is shown.
+- Release checks notify only through the fixed GitHub release link: there is no
+  auto-download or auto-install. Tray integration is included; closing to the
+  tray depends on a tray host and falls back to quitting when none is shown.
 - Rune's agent tooling (headless `--snap`, `--script`, `--tree`,
   `--list-scenes`, …) is compiled into debug/dev builds only in this pinned
   configuration; the release binary is the windowed app and does not accept
   those headless flags.
-- Verification: the Linux release build was exercised on an isolated X11
-  display, including clipboard copy, the 30-second clear, replacement
-  preservation, keyring migration, and tray behavior with a simulated watcher.
-  Native macOS and Windows desktop runs have not been exercised here.
+- Verification: local Linux debug/release builds and headless UI rendering were
+  exercised here; the real network flows against Riot/Firebase and native
+  macOS/Windows desktop runs were not exercised in this environment.

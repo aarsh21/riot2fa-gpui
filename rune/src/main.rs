@@ -1,7 +1,12 @@
-
 #![forbid(unsafe_code)]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod fcm;
+mod geocode;
+mod login;
+mod mobile;
+mod qr;
+mod riot_api;
 mod totp;
 mod tray;
 mod ui;
@@ -56,6 +61,7 @@ fn main() {
     if headless {
         app.run();
     } else {
+        tray::register_app_handle(app.handle());
         tray::attach(app).run();
     }
 }

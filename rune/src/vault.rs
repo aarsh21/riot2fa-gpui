@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,10 +17,11 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use rune::credentials::{CredentialError, Credentials};
 use serde::de::{Error as DeError, MapAccess, Visitor};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tempfile::NamedTempFile;
 use url::Url;
 
+use crate::riot_api::validate_sso_cookie_name;
 use crate::totp;
 
 const APP_DIR: &str = "Riot2FA-Rune";
@@ -48,12 +49,95 @@ const B64: GeneralPurpose = GeneralPurpose::new(
 pub struct Account {
     pub name: String,
     pub seed: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub puuid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sso: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sso_expires: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<String>,
+}
+
+fn visit_account_map<'de, A>(mut map: A, allow_expiry: bool) -> Result<Account, A::Error>
+where
+    A: MapAccess<'de>,
+{
+    let mut name: Option<String> = None;
+    let mut seed: Option<String> = None;
+    let mut puuid: Option<Option<String>> = None;
+    let mut sso: Option<Option<BTreeMap<String, String>>> = None;
+    let mut sso_expires: Option<Option<i64>> = None;
+    let mut access_token: Option<Option<String>> = None;
+    let expected: &[&str] = if allow_expiry {
+        &[
+            "name",
+            "seed",
+            "puuid",
+            "sso",
+            "sso_expires",
+            "access_token",
+        ]
+    } else {
+        &["name", "seed", "puuid", "sso", "access_token"]
+    };
+    while let Some(key) = map.next_key::<String>()? {
+        match key.as_str() {
+            "name" => {
+                if name.is_some() {
+                    return Err(<A::Error as DeError>::duplicate_field("name"));
+                }
+                name = Some(map.next_value()?);
+            }
+            "seed" => {
+                if seed.is_some() {
+                    return Err(<A::Error as DeError>::duplicate_field("seed"));
+                }
+                seed = Some(map.next_value()?);
+            }
+            "puuid" => {
+                if puuid.is_some() {
+                    return Err(<A::Error as DeError>::duplicate_field("puuid"));
+                }
+                puuid = Some(map.next_value()?);
+            }
+            "sso" => {
+                if sso.is_some() {
+                    return Err(<A::Error as DeError>::duplicate_field("sso"));
+                }
+                sso = Some(map.next_value()?);
+            }
+            "sso_expires" if allow_expiry => {
+                if sso_expires.is_some() {
+                    return Err(<A::Error as DeError>::duplicate_field("sso_expires"));
+                }
+                sso_expires = Some(map.next_value()?);
+            }
+            "access_token" => {
+                if access_token.is_some() {
+                    return Err(<A::Error as DeError>::duplicate_field("access_token"));
+                }
+                access_token = Some(map.next_value()?);
+            }
+            _ => return Err(<A::Error as DeError>::unknown_field(&key, expected)),
+        }
+    }
+    let name = name.ok_or_else(|| <A::Error as DeError>::missing_field("name"))?;
+    let seed = seed.ok_or_else(|| <A::Error as DeError>::missing_field("seed"))?;
+    Ok(Account {
+        name,
+        seed,
+        puuid: puuid.unwrap_or(None),
+        sso: sso.unwrap_or(None),
+        sso_expires: sso_expires.unwrap_or(None),
+        access_token: access_token.unwrap_or(None),
+    })
 }
 
 impl<'de> Deserialize<'de> for Account {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
-        D: serde::Deserializer<'de>,
+        D: Deserializer<'de>,
     {
         struct AccountVisitor;
 
@@ -64,41 +148,77 @@ impl<'de> Deserialize<'de> for Account {
                 formatter.write_str("an account object with name and seed")
             }
 
-            fn visit_map<A>(self, mut map: A) -> Result<Account, A::Error>
+            fn visit_map<A>(self, map: A) -> Result<Account, A::Error>
             where
                 A: MapAccess<'de>,
             {
-                let mut name: Option<String> = None;
-                let mut seed: Option<String> = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "name" => {
-                            if name.is_some() {
-                                return Err(<A::Error as DeError>::duplicate_field("name"));
-                            }
-                            name = Some(map.next_value()?);
-                        }
-                        "seed" => {
-                            if seed.is_some() {
-                                return Err(<A::Error as DeError>::duplicate_field("seed"));
-                            }
-                            seed = Some(map.next_value()?);
-                        }
-                        _ => {
-                            return Err(<A::Error as DeError>::unknown_field(
-                                &key,
-                                &["name", "seed"],
-                            ))
-                        }
-                    }
-                }
-                let name = name.ok_or_else(|| <A::Error as DeError>::missing_field("name"))?;
-                let seed = seed.ok_or_else(|| <A::Error as DeError>::missing_field("seed"))?;
-                Ok(Account { name, seed })
+                visit_account_map(map, true)
             }
         }
 
         deserializer.deserialize_map(AccountVisitor)
+    }
+}
+
+impl Account {
+    pub fn new(name: impl Into<String>, seed: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            seed: seed.into(),
+            puuid: None,
+            sso: None,
+            sso_expires: None,
+            access_token: None,
+        }
+    }
+
+    pub fn has_sso(&self) -> bool {
+        self.sso.as_ref().is_some_and(|sso| !sso.is_empty())
+    }
+}
+
+#[derive(Serialize)]
+struct SharePayload {
+    name: String,
+    seed: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    puuid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sso: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_token: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for SharePayload {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ShareVisitor;
+
+        impl<'de> Visitor<'de> for ShareVisitor {
+            type Value = SharePayload;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an account share object")
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<SharePayload, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let account = visit_account_map(map, false)?;
+                Ok(SharePayload {
+                    name: account.name,
+                    seed: account.seed,
+                    puuid: account.puuid,
+                    sso: account.sso,
+                    access_token: account.access_token,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ShareVisitor)
     }
 }
 
@@ -110,6 +230,26 @@ fn accounts_path() -> Result<PathBuf, String> {
     let config_dir = dirs::config_dir()
         .ok_or_else(|| "Could not determine the config directory.".to_string())?;
     Ok(accounts_path_in(&config_dir))
+}
+
+pub(crate) fn runtime_path(file: &str) -> Result<PathBuf, String> {
+    let config_dir = dirs::config_dir()
+        .ok_or_else(|| "Could not determine the config directory.".to_string())?;
+    Ok(config_dir.join(APP_DIR).join(file))
+}
+
+pub(crate) fn read_runtime_file(file: &str) -> Result<Option<String>, String> {
+    let path = runtime_path(file)?;
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("Could not read {}: {err}", path.display())),
+    }
+}
+
+pub(crate) fn write_runtime_file(file: &str, data: &[u8]) -> Result<(), String> {
+    let path = runtime_path(file)?;
+    write_atomic(&path, data)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -173,7 +313,7 @@ pub fn save(accounts: &[Account]) -> Result<(), String> {
 pub fn manual(name: &str, secret: &str, existing: &[Account]) -> Result<Account, String> {
     let name = validate_name(name)?;
     let seed = parse_manual_secret(secret)?;
-    let account = Account { name, seed };
+    let account = Account::new(name, seed);
     ensure_shareable(&account)?;
     if has_seed(existing, &account.seed) {
         return Err("This secret is already in your list.".to_string());
@@ -210,10 +350,21 @@ pub fn import(text: &str, existing: &[Account]) -> Result<Account, String> {
         return Err(corrupted_share());
     }
 
-    let payload: Account = serde_json::from_slice(&raw).map_err(describe_share_json_error)?;
+    let payload: SharePayload = serde_json::from_slice(&raw).map_err(describe_share_json_error)?;
     let name = validate_name(&payload.name)?;
     let seed = canonical_seed(&payload.seed)?;
-    let account = Account { name, seed };
+    let puuid = validate_optional_text(payload.puuid, "account id", 512)?;
+    let sso = validate_sso_map(payload.sso)?;
+    let access_token = validate_optional_text(payload.access_token, "access token", 16 * 1024)?;
+    let account = Account {
+        name,
+        seed,
+        puuid,
+        sso,
+        sso_expires: None,
+        access_token,
+    };
+    ensure_shareable(&account)?;
     if has_seed(existing, &account.seed) {
         return Err("This secret is already in your list.".to_string());
     }
@@ -221,7 +372,14 @@ pub fn import(text: &str, existing: &[Account]) -> Result<Account, String> {
 }
 
 pub fn export(account: &Account) -> String {
-    let raw = serde_json::to_vec(account).expect("account serializes");
+    let payload = SharePayload {
+        name: account.name.clone(),
+        seed: account.seed.clone(),
+        puuid: account.puuid.clone(),
+        sso: account.sso.clone(),
+        access_token: account.access_token.clone(),
+    };
+    let raw = serde_json::to_vec(&payload).expect("account serializes");
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
     encoder
         .write_all(&raw)
@@ -370,7 +528,8 @@ fn corrupted_share() -> String {
 fn describe_share_json_error(err: serde_json::Error) -> String {
     let message = err.to_string();
     if message.contains("unknown field") {
-        "The share code contains extra fields; only name and seed are allowed.".to_string()
+        "The share code contains extra fields; only account and saved session fields are allowed."
+            .to_string()
     } else if message.contains("duplicate field") {
         "The share code contains duplicate fields.".to_string()
     } else if message.contains("missing field `seed`") {
@@ -382,6 +541,60 @@ fn describe_share_json_error(err: serde_json::Error) -> String {
     }
 }
 
+fn validate_optional_text(
+    value: Option<String>,
+    label: &str,
+    max_len: usize,
+) -> Result<Option<String>, String> {
+    match value {
+        None => Ok(None),
+        Some(text) => {
+            if text.is_empty()
+                || text.len() > max_len
+                || text.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                Err(format!("The account {label} is invalid."))
+            } else {
+                Ok(Some(text))
+            }
+        }
+    }
+}
+
+fn validate_sso_map(
+    sso: Option<BTreeMap<String, String>>,
+) -> Result<Option<BTreeMap<String, String>>, String> {
+    let Some(sso) = sso else {
+        return Ok(None);
+    };
+    if sso.is_empty() {
+        return Ok(None);
+    }
+    if sso.len() > 32 {
+        return Err("The account session is invalid.".to_string());
+    }
+    for (name, value) in &sso {
+        if !validate_sso_cookie_name(name)
+            || value.is_empty()
+            || value.len() > 8192
+            || value.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("The account session is invalid.".to_string());
+        }
+    }
+    Ok(Some(sso))
+}
+
+fn validate_account_fields(account: &Account) -> Result<(), String> {
+    validate_optional_text(account.puuid.clone(), "account id", 512)?;
+    validate_sso_map(account.sso.clone())?;
+    validate_optional_text(account.access_token.clone(), "access token", 16 * 1024)?;
+    if account.sso_expires.is_some_and(|expires| expires < 0) {
+        return Err("The account session expiry is invalid.".to_string());
+    }
+    Ok(())
+}
+
 fn validate_account(account: &Account) -> Result<(), String> {
     if account.name.trim().is_empty() {
         return Err("The account name is empty.".to_string());
@@ -391,6 +604,7 @@ fn validate_account(account: &Account) -> Result<(), String> {
     if canonical != account.seed {
         return Err("The account secret isn't canonical base32.".to_string());
     }
+    validate_account_fields(account)?;
     ensure_shareable(account)
 }
 
@@ -628,10 +842,12 @@ fn load_from_path(path: &Path, credentials: &Credentials) -> Result<Vec<Account>
             .map_err(|err| format!("Could not open {}: {err}.", path.display()))?
         {
             Some(key) => key,
-            None => return Err(format!(
+            None => {
+                return Err(format!(
                 "Could not open {}: the vault encryption key is missing from the credential store.",
                 path.display()
-            )),
+            ))
+            }
         };
         let result = decrypt_accounts(&vault, &key, path);
         key.fill(0);
@@ -702,10 +918,19 @@ mod tests {
     const SEED_2: &str = "MZXW6YTBOI";
 
     fn account(name: &str, seed: &str) -> Account {
-        Account {
-            name: name.to_string(),
-            seed: seed.to_string(),
-        }
+        Account::new(name, seed)
+    }
+
+    fn session_account(name: &str, seed: &str) -> Account {
+        let mut account = Account::new(name, seed);
+        account.puuid = Some("puuid-123".to_string());
+        account.sso = Some(BTreeMap::from([
+            ("ssid".to_string(), "session-value".to_string()),
+            ("tdid".to_string(), "device-value".to_string()),
+        ]));
+        account.sso_expires = Some(1_900_000_000);
+        account.access_token = Some("eyJhbGciOiJub25lIn0.payload.signature".to_string());
+        account
     }
 
     fn compress(raw: &[u8]) -> Vec<u8> {
@@ -845,7 +1070,7 @@ mod tests {
     }
 
     #[test]
-    fn export_contains_only_name_and_seed_and_round_trips() {
+    fn export_contains_only_name_and_seed_for_codes_only_accounts_and_round_trips() {
         let acct = account("Alice", SEED);
         let code = export(&acct);
         assert!(code.starts_with(SHARE_PREFIX));
@@ -863,6 +1088,62 @@ mod tests {
 
         let unicode = account("Üser #1 \"quoted\"", SEED_2);
         assert_eq!(import(&export(&unicode), &[]).unwrap(), unicode);
+    }
+
+    #[test]
+    fn share_export_includes_session_without_local_expiry_and_round_trips() {
+        let acct = session_account("Alice", SEED);
+        let code = export(&acct);
+        let raw = share_json(&code);
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        let object = value.as_object().unwrap();
+        let keys: BTreeSet<_> = object.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from(["name", "seed", "puuid", "sso", "access_token"])
+        );
+        assert!(object.get("sso_expires").is_none());
+
+        let imported = import(&code, &[]).unwrap();
+        assert_eq!(imported.sso_expires, None);
+        assert_eq!(imported.puuid, acct.puuid);
+        assert_eq!(imported.sso, acct.sso);
+        assert_eq!(imported.access_token, acct.access_token);
+        assert_eq!(imported.name, acct.name);
+        assert_eq!(imported.seed, acct.seed);
+    }
+
+    #[test]
+    fn imports_share_code_from_the_python_app_with_session_fields() {
+        let code = "RIOT2FA1-eNqrVspLzE1VslIKyEmsTC1Sdg0NV9JRKk5NTQGKeTkFh0cauwS4egR4GwdEBABlCkpLM0FSiUnJuoZGxiC1xflKVtVACixebKhUq6OUmJycWlwcX5KfnZoHFATSSrUAntQgUQ==";
+        let imported = import(code, &[]).unwrap();
+        assert_eq!(imported.name, "Player#EUW");
+        assert_eq!(imported.seed, "JBSWY3DPEHPK3PXP");
+        assert_eq!(imported.puuid.as_deref(), Some("abc-123"));
+        assert_eq!(imported.sso.as_ref().unwrap()["ssid"], "s1");
+        assert_eq!(imported.access_token.as_deref(), Some("tok"));
+        assert_eq!(imported.sso_expires, None);
+    }
+
+    #[test]
+    fn session_fields_are_encrypted_in_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Riot2FA-Rune").join("accounts.json");
+        let credentials = Credentials::memory();
+        let acct = session_account("Alice", SEED);
+        save_to_path(&path, std::slice::from_ref(&acct), &credentials).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        for marker in [
+            "Alice",
+            SEED,
+            "puuid-123",
+            "session-value",
+            "device-value",
+            "eyJhbGciOiJub25lIn0",
+        ] {
+            assert!(!raw.contains(marker), "vault leaked {marker}");
+        }
+        assert_eq!(load_from_path(&path, &credentials).unwrap(), vec![acct]);
     }
 
     #[test]
@@ -957,15 +1238,30 @@ mod tests {
     #[test]
     fn import_rejects_extra_fields_and_invalid_payloads() {
         let extra_fields = [
-            r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","puuid":"abc"}"#,
-            r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","sso":{"ssid":"x"}}"#,
-            r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","access_token":"tok"}"#,
             r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","sso_expires":1}"#,
             r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","issuer":"Example"}"#,
+            r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","extra":true}"#,
         ];
         for json in extra_fields {
             let err = import(&make_share(json), &[]).unwrap_err();
             assert!(err.contains("extra fields"), "unexpected error: {err}");
+        }
+
+        let invalid_session_fields = [
+            r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","puuid":""}"#,
+            r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","puuid":"has space"}"#,
+            r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","puuid":5}"#,
+            r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","sso":[]}"#,
+            r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","sso":{"ssid":""}}"#,
+            r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","sso":{"ssid":"has space"}}"#,
+            r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","sso":{"bad cookie":"x"}}"#,
+            r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","sso":{"ssid":5}}"#,
+            r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","access_token":""}"#,
+            r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","access_token":"has space"}"#,
+            r#"{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","access_token":5}"#,
+        ];
+        for json in invalid_session_fields {
+            assert!(import(&make_share(json), &[]).is_err(), "accepted {json}");
         }
 
         let missing_name = make_share(r#"{"seed":"JBSWY3DPEHPK3PXP"}"#);
@@ -1098,8 +1394,13 @@ mod tests {
         assert!(err.contains("parse"), "{err}");
 
         let bad_documents = [
-            r#"[{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","sso":{"ssid":"x"}}]"#,
-            r#"[{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","access_token":"tok"}]"#,
+            r#"[{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","sso_expires":-1}]"#,
+            r#"[{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","sso_expires":"never"}]"#,
+            r#"[{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","puuid":""}]"#,
+            r#"[{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","access_token":5}]"#,
+            r#"[{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","sso":[]}]"#,
+            r#"[{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","sso":{"bad cookie":"x"}}]"#,
+            r#"[{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","puuid":"a","puuid":"b"}]"#,
             r#"[["Alice","JBSWY3DPEHPK3PXP"]]"#,
             r#"[{"name":"Alice","name":"Bob","seed":"JBSWY3DPEHPK3PXP"}]"#,
             r#"[{"name":"Alice","seed":"JBSWY3DPEHPK3PXP","seed":"MZXW6YTBOI"}]"#,

@@ -1,14 +1,31 @@
-
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use rune::{
-    App, AppHandle, CloseResponse, SvgRasterOptions, Tray, TrayEvent, TrayIcon, TrayItem,
-    TraySpec, Tx,
+    App, AppHandle, CloseResponse, SvgRasterOptions, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec,
+    Tx,
 };
 
 use crate::ui;
 
 static HOST_SHOWN: AtomicBool = AtomicBool::new(false);
+static APP_HANDLE: OnceLock<AppHandle<ui::State>> = OnceLock::new();
+
+pub fn register_app_handle(handle: AppHandle<ui::State>) {
+    let _ = APP_HANDLE.set(handle);
+}
+
+pub fn show_main_window() {
+    if let Some(handle) = APP_HANDLE.get() {
+        handle.open();
+    }
+}
+
+pub fn hide_main_window() {
+    if let Some(handle) = APP_HANDLE.get() {
+        handle.hide();
+    }
+}
 
 pub fn attach(app: App<ui::State>) -> App<ui::State> {
     let handle = app.handle();
@@ -89,7 +106,7 @@ fn on_visibility(state: &mut ui::State, _visible: bool, _tx: &mut Tx) {
         state.modal.as_ref(),
         Some(ui::state::Modal::ViewSecret { .. } | ui::state::Modal::Share { .. })
     ) {
-        state.close_modal();
+        state.dismiss_modal_for_hide();
     }
 }
 
@@ -114,8 +131,8 @@ fn tray_icon() -> TrayIcon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::Tx;
     use crate::ui::state::{Modal, State};
+    use rune::Tx;
 
     #[test]
     fn tray_icon_renders_two_scales() {

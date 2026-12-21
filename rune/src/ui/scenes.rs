@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 
 use rune::TextEdit;
 
+use crate::fcm::FcmStatus;
 use crate::vault::{self, Account};
 
 use super::state::{CopyFeedback, Modal, State, Tab, ToastKind};
@@ -34,12 +36,23 @@ fn synthetic(count: usize) -> State {
         .iter()
         .zip(SEEDS.iter())
         .take(count)
-        .map(|(name, seed)| Account {
-            name: (*name).to_string(),
-            seed: (*seed).to_string(),
-        })
+        .map(|(name, seed)| Account::new(*name, *seed))
         .collect();
     State::with_accounts(accounts)
+}
+
+fn android_synthetic() -> State {
+    let mut state = synthetic(3);
+    state.fcm_status = FcmStatus::Ready;
+    if let Some(first) = state.accounts.first_mut() {
+        first.puuid = Some("demo-puuid-001".to_string());
+        first.sso = Some(BTreeMap::from([
+            ("ssid".to_string(), "demo-session".to_string()),
+            ("tdid".to_string(), "demo-device".to_string()),
+        ]));
+        first.access_token = Some("demo-access-token".to_string());
+    }
+    state
 }
 
 type Scene = (&'static str, fn(&mut State));
@@ -96,8 +109,7 @@ pub const SCENES: &[Scene] = &[
         *s = synthetic(3);
         s.open_secret(0);
         s.secret_copy_error = Some(
-            "The clipboard didn't accept the secret (denied by clipboard). Try again."
-                .to_string(),
+            "The clipboard didn't accept the secret (denied by clipboard). Try again.".to_string(),
         );
     }),
     ("share-dialog", |s| {
@@ -128,9 +140,92 @@ pub const SCENES: &[Scene] = &[
             ),
         });
     }),
-    ("mobile", |s| {
-        *s = synthetic(3);
-        s.tab = Tab::Mobile;
+    ("android", |s| {
+        *s = android_synthetic();
+        s.tab = Tab::Android;
+    }),
+    ("android-empty", |s| {
+        *s = synthetic(0);
+        s.fcm_status = FcmStatus::Ready;
+        s.tab = Tab::Android;
+    }),
+    ("android-push", |s| {
+        *s = android_synthetic();
+        s.tab = Tab::Android;
+        s.modal = Some(Modal::MfaPrompt {
+            account_index: 0,
+            suuid: "demo-suuid".to_string(),
+            cluster: "usw2".to_string(),
+            puuid: "demo-puuid-001".to_string(),
+            who: "Demo Account#EUW".to_string(),
+            location: "Location: Mumbai, India".to_string(),
+            geo: Some(("19.076".to_string(), "72.8777".to_string())),
+            location_id: 1,
+            time: "Time: 12:34:56".to_string(),
+            status: None,
+            busy: false,
+        });
+    }),
+    ("android-qr-pick", |s| {
+        *s = android_synthetic();
+        s.tab = Tab::Android;
+        if let Some(second) = s.accounts.get_mut(1) {
+            second.puuid = Some("demo-puuid-002".to_string());
+            second.sso = Some(BTreeMap::from([(
+                "ssid".to_string(),
+                "demo-session-2".to_string(),
+            )]));
+        }
+        s.modal = Some(Modal::QrPick {
+            usable: vec![0, 1],
+            suuid: "demo-suuid".to_string(),
+            cluster: "usw2".to_string(),
+        });
+    }),
+    ("android-qr-confirm", |s| {
+        *s = android_synthetic();
+        s.tab = Tab::Android;
+        s.modal = Some(Modal::QrConfirm {
+            account_index: 0,
+            name: "Demo Account".to_string(),
+            suuid: "demo-suuid".to_string(),
+            cluster: "usw2".to_string(),
+            token: "demo-token".to_string(),
+            location: "Location: Mumbai, India".to_string(),
+            geo: Some(("19.076".to_string(), "72.8777".to_string())),
+            location_id: 1,
+            time: Some("Time: 12:34:56".to_string()),
+            status: None,
+            busy: false,
+        });
+    }),
+    ("android-login-busy", |s| {
+        *s = android_synthetic();
+        s.tab = Tab::Android;
+        s.login_busy = true;
+        s.modal = Some(Modal::LoginBusy);
+    }),
+    ("android-info", |s| {
+        *s = android_synthetic();
+        s.tab = Tab::Android;
+        s.modal = Some(Modal::Info {
+            title: "Success".to_string(),
+            message: "2FA added for Demo Account#EUW\n\nPush approval is enabled for this account."
+                .to_string(),
+        });
+    }),
+    ("android-error", |s| {
+        *s = android_synthetic();
+        s.tab = Tab::Android;
+        s.modal = Some(Modal::Error {
+            title: "Sign-in failed".to_string(),
+            message: "CloudSession expired".to_string(),
+            details: Some(
+                "Request: POST https://authenticate.riotgames.com/api/v1/session/authentication\nStatus: 401 Unauthorized\n\nResponse body:\n{\n  \"error\": \"session expired\"\n}"
+                    .to_string(),
+            ),
+            show_details: true,
+        });
     }),
     ("load-error", |s| {
         *s = synthetic(0);

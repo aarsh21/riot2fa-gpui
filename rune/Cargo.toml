@@ -28,3 +28,18 @@ url = "2"
 tempfile = "3"
 semver = "1"
 ureq = { version = "=3.5.0", default-features = false, features = ["rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query", "rustls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+fcm-push-listener = "4"
+tokio-stream = "0.1"
+chromiumoxide = { version = "0.7", default-features = false, features = ["tokio-runtime"] }
+futures = "0.3"
+xcap = "0.9"
+rqrr = "0.9"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
+
+[dev-dependencies]
+qrcode = { version = "0.14", default-features = false }

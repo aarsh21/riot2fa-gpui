@@ -80,6 +80,9 @@ mod tests {
 
     #[test]
     fn invalid_seed_errors() {
-        assert_eq!(totp_sha256_at("not base32 !!!", 0), Err(TotpError::InvalidSeed));
+        assert_eq!(
+            totp_sha256_at("not base32 !!!", 0),
+            Err(TotpError::InvalidSeed)
+        );
     }
 }

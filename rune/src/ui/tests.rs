@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::ffi::OsString;
 #[cfg(target_os = "linux")]
@@ -6,15 +7,17 @@ use std::fs;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
-use std::time::Duration;
 
 use rune::clipboard::MemoryClipboard;
 use rune::{CopyError, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, Tx};
 #[cfg(target_os = "linux")]
 use tempfile::TempDir;
 
+use crate::fcm::FcmStatus;
+use crate::mobile;
 use crate::totp;
 use crate::vault::{self, Account};
 
@@ -79,10 +82,7 @@ impl Drop for Sandbox {
 }
 
 fn account(name: &str, seed: &str) -> Account {
-    Account {
-        name: name.to_string(),
-        seed: seed.to_string(),
-    }
+    Account::new(name, seed)
 }
 
 fn demo_state() -> State {
@@ -321,21 +321,19 @@ fn synthetic_scenes_never_read_or_write_the_vault() {
 }
 
 #[test]
-fn empty_and_mobile_views_do_not_redraw_without_feedback() {
+fn empty_and_android_views_do_not_redraw_without_feedback() {
     let mut tx = Tx::default();
     let mut empty = State::with_accounts(Vec::new());
     assert!(!poll(&mut empty, 0.0, &mut tx));
     assert!(tx.wakes.is_empty(), "empty view must not schedule a wake");
 
     let mut tx = Tx::default();
-    let mut mobile = demo_state();
-    mobile.clock_frozen = false;
-    mobile.tab = Tab::Mobile;
-    assert!(!poll(&mut mobile, 0.0, &mut tx));
-    assert!(
-        tx.wakes.is_empty(),
-        "Riot Mobile view must not schedule a wake"
-    );
+    let mut android = demo_state();
+    android.clock_frozen = false;
+    android.tab = Tab::Android;
+    android.fcm_status = FcmStatus::Ready;
+    assert!(!poll(&mut android, 0.0, &mut tx));
+    assert!(tx.wakes.is_empty(), "Android view must not schedule a wake");
 
     let mut tx = Tx::default();
     let mut live = demo_state();
@@ -367,11 +365,12 @@ fn empty_and_mobile_views_do_not_redraw_without_feedback() {
     assert!(!rt.frame(0.0), "empty view has nothing to animate");
     assert!(!rt.frame(1.0), "empty view stays parked");
 
-    let mut mobile = demo_state();
-    mobile.tab = Tab::Mobile;
-    let mut rt = runtime(mobile);
-    assert!(!rt.frame(0.0), "Riot Mobile view is static without a toast");
-    assert!(!rt.frame(1.0), "Riot Mobile view stays parked");
+    let mut android = demo_state();
+    android.tab = Tab::Android;
+    android.fcm_status = FcmStatus::Ready;
+    let mut rt = runtime(android);
+    assert!(!rt.frame(0.0), "Android view is static without a toast");
+    assert!(!rt.frame(1.0), "Android view stays parked");
 
     let mut rt = runtime(State::with_accounts(Vec::new()));
     rt.update(|s, _| {
@@ -809,47 +808,75 @@ fn tampered_vault_shows_error_and_preserves_file() {
 }
 
 #[test]
-fn riot_mobile_view_is_guidance_only_and_scrolls() {
+fn android_tab_includes_official_phone_guide_and_scrolls() {
     let mut rt = runtime(State::with_accounts(Vec::new()));
 
     press(&mut rt, Key::Command('2'), Mods::CMD);
-    assert_eq!(rt.state.tab, Tab::Mobile);
+    assert_eq!(rt.state.tab, Tab::Android);
+    assert!(rt.find("tab-codes").is_some());
+    assert!(rt.find("tab-android").is_some());
+    assert!(rt.find("tab-riot-mobile").is_none());
+    assert!(rt.find("mobile-page").is_none());
 
     let texts = all_text(&rt);
     for expected in [
+        "Official phone app setup",
         "Open the Riot Account page",
         "Enable email MFA first",
         "Sign in to Riot Mobile on your phone",
         "Choose Activate next to Riot Mobile",
         "Scan the displayed QR code",
-        "Desktop codes and Riot Mobile are separate",
-        "It does not enroll with Riot",
+        "The controls above emulate the same app on this PC.",
+        "Add via Riot login",
+        "Sign in with QR",
     ] {
-        assert!(texts.contains(expected), "missing guidance: {expected}");
+        assert!(
+            texts.contains(expected),
+            "missing merged Android text: {expected}"
+        );
     }
     assert!(texts.contains(RIOT_ACCOUNT_URL));
+    for key in [
+        "android-page",
+        "android-scroll",
+        "android-phone-guide",
+        "android-phone-header",
+        "android-phone-badge",
+        "android-phone-step-1",
+        "android-phone-step-2",
+        "android-phone-step-3",
+        "android-phone-step-4",
+        "android-phone-step-5",
+        "open-riot-account",
+    ] {
+        assert!(rt.find(key).is_some(), "missing merged Android key: {key}");
+    }
+
+    let before = rt.scroll_offset_f64("android-scroll").unwrap().1;
+    let (x, y) = rt.find("android-scroll").unwrap();
+    for _ in 0..4 {
+        rt.wheel(x, y, -400.0);
+        frames(&mut rt, 20);
+    }
+    let after = rt.scroll_offset_f64("android-scroll").unwrap().1;
+    assert!(
+        after > before,
+        "wheel should scroll the Android page to the phone guide ({before} → {after})"
+    );
 
     click(&mut rt, "open-riot-account");
     assert_eq!(
         rt.take_url_requests(),
         vec![RIOT_ACCOUNT_URL.to_string()],
-        "the guide opens only the official Riot Account URL"
+        "the phone guide opens only the official Riot Account URL"
     );
     assert!(rt.take_copy_request().is_none());
     assert_eq!(rt.state.modal, None);
 
-    let before = rt.scroll_offset_f64("mobile-scroll").unwrap().1;
-    let (x, y) = rt.find("mobile-scroll").unwrap();
-    rt.wheel(x, y, -360.0);
-    frames(&mut rt, 20);
-    let after = rt.scroll_offset_f64("mobile-scroll").unwrap().1;
-    assert!(
-        after > before,
-        "wheel should scroll the setup guide ({before} → {after})"
-    );
-
     press(&mut rt, Key::Command('1'), Mods::CMD);
     assert_eq!(rt.state.tab, Tab::Accounts);
+    press(&mut rt, Key::Command('3'), Mods::CMD);
+    assert_eq!(rt.state.tab, Tab::Accounts, "there is no third tab");
 }
 
 #[test]
@@ -1198,8 +1225,8 @@ fn headless_startup_never_starts_release_check() {
     let state = (spec.init)();
     assert!(state.update.available().is_none());
 
-    let mut rt = rune::App::new(crate::app_spec(true))
-        .headless_runtime(WINDOW, Env::new(true, 1.0));
+    let mut rt =
+        rune::App::new(crate::app_spec(true)).headless_runtime(WINDOW, Env::new(true, 1.0));
     rt.frame(0.0);
     assert!(rt.state.update.available().is_none());
     assert!(rt.find("release-notice").is_none());
@@ -1213,4 +1240,424 @@ fn test_builds_never_start_release_checks_on_load() {
     wait_for_load(&mut rt);
     assert!(rt.state.update.available().is_none());
     assert!(rt.find("release-notice").is_none());
+}
+
+fn android_state() -> State {
+    let mut first = account("Demo Account", VECTOR_SEED);
+    first.puuid = Some("puuid-demo-1".to_string());
+    first.sso = Some(BTreeMap::from([
+        ("ssid".to_string(), "demo-session".to_string()),
+        ("tdid".to_string(), "demo-device".to_string()),
+    ]));
+    let mut state = State::with_accounts(vec![
+        first,
+        account("Smurf Account", "OJUW65BSMZQS2ZDFNVXS2MBQGE"),
+        account("Alt Account", "OJUW65BSMZQS2ZDFNVXS2MBQGI"),
+    ]);
+    state.fcm_status = FcmStatus::Ready;
+    state.freeze_clock(VECTOR_TIME);
+    state
+}
+
+fn demo_push(
+    suuid: &str,
+    attempted_at: i64,
+    game_name: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    serde_json::json!({
+        "puuid": "puuid-demo-1",
+        "suuid": suuid,
+        "cluster": "usw2",
+        "attempted_at": attempted_at,
+        "riot_id_game_name": game_name,
+        "riot_id_tag_line": "EUW",
+        "geolocation_latitude": "19.076",
+        "geolocation_longitude": "72.8777",
+    })
+    .as_object()
+    .unwrap()
+    .clone()
+}
+
+#[test]
+fn android_tab_shows_controls_listener_status_and_account_states() {
+    let mut rt = runtime(android_state());
+
+    press(&mut rt, Key::Command('2'), Mods::CMD);
+    assert_eq!(rt.state.tab, Tab::Android);
+
+    let texts = all_text(&rt);
+    for expected in [
+        "Riot Mobile on desktop",
+        "Emulates the Riot Mobile app",
+        "Push ready",
+        "Add via Riot login",
+        "Sign in with QR",
+        "Login approvals",
+        "Push listener connected",
+        "Android accounts",
+        "1 of 3 with a saved Riot session",
+        "Android ready",
+        "Codes only",
+        "Only use accounts you own",
+        "Official phone app setup",
+        "Open the Riot Account page",
+        "Enable email MFA first",
+        "Sign in to Riot Mobile on your phone",
+        "Choose Activate next to Riot Mobile",
+        "Scan the displayed QR code",
+    ] {
+        assert!(texts.contains(expected), "missing Android text: {expected}");
+    }
+
+    for key in [
+        "android-page",
+        "android-header",
+        "android-scroll",
+        "android-content",
+        "android-actions-card",
+        "android-add-login",
+        "android-scan-qr",
+        "android-push-card",
+        "android-listener-status",
+        "android-accounts-card",
+        "android-account-row-0",
+        "android-account-status-0",
+        "android-account-row-1",
+        "android-account-status-1",
+        "android-notice",
+        "android-phone-guide",
+        "android-phone-header",
+        "android-phone-badge",
+        "android-phone-step-1",
+        "android-phone-step-5",
+        "open-riot-account",
+    ] {
+        assert!(rt.find(key).is_some(), "missing Android key: {key}");
+    }
+
+    click(&mut rt, "android-add-login");
+    assert_eq!(
+        rt.state.toast.as_ref().map(|toast| toast.text.as_str()),
+        Some("Riot login is unavailable in this preview.")
+    );
+    assert_eq!(rt.state.modal, None);
+
+    click(&mut rt, "android-scan-qr");
+    assert_eq!(
+        rt.state.toast.as_ref().map(|toast| toast.text.as_str()),
+        Some("QR screen scanning is unavailable in this preview.")
+    );
+    assert_eq!(rt.state.modal, None);
+
+    let before = rt.scroll_offset_f64("android-scroll").unwrap().1;
+    let (x, y) = rt.find("android-scroll").unwrap();
+    rt.wheel(x, y, -360.0);
+    frames(&mut rt, 20);
+    let after = rt.scroll_offset_f64("android-scroll").unwrap().1;
+    assert!(
+        after > before,
+        "wheel should scroll the Android view ({before} → {after})"
+    );
+
+    press(&mut rt, Key::Command('1'), Mods::CMD);
+    assert_eq!(rt.state.tab, Tab::Accounts);
+}
+
+#[test]
+fn android_qr_requires_a_riot_login_account() {
+    let mut state = State::with_accounts(vec![account("Manual Account", VECTOR_SEED)]);
+    state.freeze_clock(VECTOR_TIME);
+    let mut rt = runtime(state);
+    press(&mut rt, Key::Command('2'), Mods::CMD);
+    click(&mut rt, "android-scan-qr");
+    match &rt.state.modal {
+        Some(Modal::Error { title, message, .. }) => {
+            assert_eq!(title, "No usable account");
+            assert_eq!(
+                message,
+                "QR sign-in needs an account added with Riot login."
+            );
+        }
+        other => panic!("expected no-usable-account error, got {other:?}"),
+    }
+    assert!(all_text(&rt).contains("No usable account"));
+    assert_eq!(rt.take_url_requests(), Vec::<String>::new());
+    click(&mut rt, "error-close");
+    assert_eq!(rt.state.modal, None);
+}
+
+#[test]
+fn android_push_prompt_renders_maps_and_queues_next_attempt() {
+    let mut state = android_state();
+    state.tab = Tab::Android;
+    let mut rt = runtime(state);
+    let now = mobile::now_wall_ms() as i64;
+
+    rt.update(|state, _| {
+        assert!(state.ingest_push(demo_push("first", now, "Demo")));
+    });
+    frames(&mut rt, 3);
+    match &rt.state.modal {
+        Some(Modal::MfaPrompt {
+            suuid,
+            who,
+            location,
+            geo,
+            busy,
+            ..
+        }) => {
+            assert_eq!(suuid, "first");
+            assert_eq!(who, "Demo#EUW");
+            assert_eq!(location, "Location: locating…");
+            assert_eq!(geo, &Some(("19.076".to_string(), "72.8777".to_string())));
+            assert!(!busy);
+        }
+        other => panic!("expected push prompt, got {other:?}"),
+    }
+    assert_eq!(text_of(&rt, "mfa-who"), "Demo#EUW");
+    assert!(text_of(&rt, "mfa-time").starts_with("Time: "));
+    for key in ["mfa-refuse", "mfa-allow", "mfa-map", "mfa-location"] {
+        assert!(rt.find(key).is_some(), "missing push prompt key: {key}");
+    }
+
+    click(&mut rt, "mfa-map");
+    assert_eq!(
+        rt.take_url_requests(),
+        vec!["https://www.google.com/maps?q=19.076,72.8777".to_string()]
+    );
+
+    click(&mut rt, "mfa-refuse");
+    assert!(matches!(
+        &rt.state.modal,
+        Some(Modal::MfaPrompt { suuid, busy, .. }) if suuid == "first" && !busy
+    ));
+    assert_eq!(
+        rt.state.toast.as_ref().map(|toast| toast.text.as_str()),
+        Some("Push approval is unavailable in this preview.")
+    );
+
+    rt.update(|state, _| {
+        assert!(state.ingest_push(demo_push("second", now, "Second")));
+    });
+    frames(&mut rt, 2);
+    assert!(matches!(
+        &rt.state.modal,
+        Some(Modal::MfaPrompt { suuid, .. }) if suuid == "first"
+    ));
+
+    rt.update(|state, _| state.close_modal());
+    frames(&mut rt, 2);
+    match &rt.state.modal {
+        Some(Modal::MfaPrompt {
+            suuid, who, busy, ..
+        }) => {
+            assert_eq!(suuid, "second");
+            assert_eq!(who, "Second#EUW");
+            assert!(!busy);
+        }
+        other => panic!("expected queued push prompt, got {other:?}"),
+    }
+    click(&mut rt, "mfa-refuse");
+    assert!(rt.take_copy_request().is_none());
+    rt.update(|state, _| state.close_modal());
+    frames(&mut rt, 2);
+    assert_eq!(rt.state.modal, None);
+}
+
+#[test]
+fn android_qr_dialogs_show_accounts_location_and_preview_guards() {
+    let mut state = android_state();
+    state.tab = Tab::Android;
+    state.accounts[1].name = "Demo Account".to_string();
+    state.accounts[1].puuid = Some("second-puuid".to_string());
+    state.accounts[1].sso = Some(BTreeMap::from([(
+        "ssid".to_string(),
+        "second-session".to_string(),
+    )]));
+    state.modal = Some(Modal::QrPick {
+        usable: vec![0, 1],
+        suuid: "suuid".to_string(),
+        cluster: "usw2".to_string(),
+    });
+    let mut rt = runtime(state);
+    for key in ["qr-pick-0", "qr-pick-1", "qr-pick-cancel"] {
+        assert!(rt.find(key).is_some(), "missing QR pick key: {key}");
+    }
+    let pick_texts = all_text(&rt);
+    assert!(pick_texts.contains("Sign in with QR"));
+    assert!(pick_texts.contains("Demo Account  ·  puuid-"));
+    click(&mut rt, "qr-pick-0");
+    assert_eq!(rt.state.modal, None);
+    assert_eq!(
+        rt.state.toast.as_ref().map(|toast| toast.text.as_str()),
+        Some("QR sign-in is unavailable in this preview.")
+    );
+
+    let mut state = android_state();
+    state.tab = Tab::Android;
+    state.modal = Some(Modal::QrConfirm {
+        account_index: 0,
+        name: "Demo Account".to_string(),
+        suuid: "suuid".to_string(),
+        cluster: "usw2".to_string(),
+        token: "demo-token".to_string(),
+        location: "Location: Mumbai, India".to_string(),
+        geo: Some(("19.076".to_string(), "72.8777".to_string())),
+        location_id: 1,
+        time: Some("Time: 12:34:56".to_string()),
+        status: None,
+        busy: false,
+    });
+    let mut rt = runtime(state);
+    let texts = all_text(&rt);
+    for expected in [
+        "Approve this sign-in?",
+        "Demo Account",
+        "Location: Mumbai, India",
+        "Time: 12:34:56",
+    ] {
+        assert!(
+            texts.contains(expected),
+            "missing QR confirm text: {expected}"
+        );
+    }
+    for key in [
+        "qr-confirm-name",
+        "qr-location",
+        "qr-time",
+        "qr-map",
+        "qr-allow",
+        "qr-cancel",
+    ] {
+        assert!(rt.find(key).is_some(), "missing QR confirm key: {key}");
+    }
+    click(&mut rt, "qr-map");
+    assert_eq!(
+        rt.take_url_requests(),
+        vec!["https://www.google.com/maps?q=19.076,72.8777".to_string()]
+    );
+    click(&mut rt, "qr-allow");
+    assert!(matches!(
+        &rt.state.modal,
+        Some(Modal::QrConfirm { busy, .. }) if !busy
+    ));
+    assert_eq!(
+        rt.state.toast.as_ref().map(|toast| toast.text.as_str()),
+        Some("QR sign-in is unavailable in this preview.")
+    );
+    click(&mut rt, "qr-cancel");
+    assert_eq!(rt.state.modal, None);
+}
+
+#[test]
+fn android_info_error_login_and_working_dialogs_render_and_close() {
+    let mut state = android_state();
+    state.modal = Some(Modal::Info {
+        title: "Success".to_string(),
+        message: "2FA added for Demo Account#EUW\n\nPush approval is enabled for this account."
+            .to_string(),
+    });
+    let mut rt = runtime(state);
+    assert!(all_text(&rt).contains("2FA added for Demo Account#EUW"));
+    assert_eq!(
+        text_of(&rt, "info-message"),
+        "2FA added for Demo Account#EUW\n\nPush approval is enabled for this account."
+    );
+    click(&mut rt, "info-close");
+    assert_eq!(rt.state.modal, None);
+
+    let details =
+        "Request: POST https://authenticate.riotgames.com/api/v1/session/authentication\nStatus: 401 Unauthorized\n\nResponse body:\n{}"
+            .to_string();
+    let mut state = android_state();
+    state.modal = Some(Modal::Error {
+        title: "Sign-in failed".to_string(),
+        message: "CloudSession expired".to_string(),
+        details: Some(details.clone()),
+        show_details: false,
+    });
+    let (mut rt, board) = runtime_with_board(state);
+    assert!(all_text(&rt).contains("CloudSession expired"));
+    assert!(rt.find("error-details").is_none());
+    click(&mut rt, "error-toggle-details");
+    assert_eq!(text_of(&rt, "error-details"), details);
+    click(&mut rt, "error-copy-details");
+    assert_eq!(clipboard_text(&board).as_deref(), Some(details.as_str()));
+    assert_eq!(
+        rt.state.toast.as_ref().map(|toast| toast.text.as_str()),
+        Some("Copied error details")
+    );
+    click(&mut rt, "error-close");
+    assert_eq!(rt.state.modal, None);
+
+    let mut state = android_state();
+    state.login_busy = true;
+    state.modal = Some(Modal::LoginBusy);
+    let mut rt = runtime(state);
+    assert!(all_text(&rt).contains("A browser window is open"));
+    click(&mut rt, "login-cancel");
+    assert_eq!(rt.state.modal, None);
+    assert!(!rt.state.login_busy);
+
+    let mut state = android_state();
+    state.modal = Some(Modal::Working {
+        title: "Sign in with QR".to_string(),
+        message: "Loading sign-in request for Demo Account…".to_string(),
+    });
+    let mut rt = runtime(state);
+    assert_eq!(
+        text_of(&rt, "working-message"),
+        "Loading sign-in request for Demo Account…"
+    );
+    press(&mut rt, Key::Escape, Mods::NONE);
+    assert!(matches!(rt.state.modal, Some(Modal::Working { .. })));
+}
+
+#[test]
+fn android_scenes_mount_expected_controls() {
+    let expected: [(&str, &[&str]); 8] = [
+        (
+            "android",
+            &[
+                "android-page",
+                "android-add-login",
+                "android-listener-badge",
+            ],
+        ),
+        (
+            "android-empty",
+            &["android-accounts-empty", "android-add-login"],
+        ),
+        (
+            "android-push",
+            &["mfa-prompt-dialog", "mfa-allow", "mfa-refuse"],
+        ),
+        ("android-qr-pick", &["qr-pick-0", "qr-pick-1"]),
+        (
+            "android-qr-confirm",
+            &["qr-confirm-dialog", "qr-allow", "qr-cancel"],
+        ),
+        ("android-login-busy", &["login-busy-dialog", "login-cancel"]),
+        ("android-info", &["info-dialog", "info-close"]),
+        (
+            "android-error",
+            &["error-dialog", "error-details", "error-close"],
+        ),
+    ];
+    for (name, keys) in expected {
+        let (_, apply) = super::SCENES
+            .iter()
+            .find(|(scene, _)| *scene == name)
+            .unwrap_or_else(|| panic!("missing scene {name}"));
+        let mut state = State::with_accounts(Vec::new());
+        apply(&mut state);
+        let rt = runtime(state);
+        for key in keys {
+            assert!(
+                rt.find(key).is_some(),
+                "scene {name} missing expected key {key}"
+            );
+        }
+    }
 }

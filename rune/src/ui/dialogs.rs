@@ -1,12 +1,15 @@
-
-use rune::{col, icon, row, text, Color, El, TextStyle, Tx};
+use rune::{col, el, icon, row, text, Color, El, TextStyle, Tx};
 use rune_kit::{
-    Button, ButtonVariant, Callout, CalloutVariant, ControlSize, Dialog, Field, Kit, TextInput,
+    Button, ButtonVariant, Callout, CalloutVariant, ControlSize, Dialog, Field, Kit, Link, Spinner,
+    TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
+use crate::mobile;
+use crate::vault::Account;
+
 use super::state::{Modal, State, ToastKind};
-use super::style::{group_seed, inset_ring, CODE_BOX, OVERLINE};
+use super::style::{group_seed, inset_ring, BODY, CODE_BOX, OVERLINE, SMALL};
 
 const DIALOG_WIDTH: f32 = 480.0;
 const DIALOG_BODY_GAP: f32 = 14.0;
@@ -20,6 +23,16 @@ fn action_button(label: &str, variant: ButtonVariant) -> Button {
 
 fn footer(leading: El, trailing: El) -> El {
     row().gap(8.0).items_center().child(leading).child(trailing)
+}
+
+fn spread_footer(leading: El, trailing: El) -> El {
+    row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(leading)
+        .child(el().grow(1.0))
+        .child(trailing)
 }
 
 fn cancel_button(k: &Kit) -> El {
@@ -78,6 +91,52 @@ pub fn mount(state: &State, k: &Kit, layers: &mut Vec<El>) {
         Modal::ConfirmRemove { index, error } => {
             confirm_remove_dialog(state, *index, error.as_deref(), k, layers)
         }
+        Modal::LoginBusy => login_busy_dialog(k, layers),
+        Modal::Working { title, message } => working_dialog(title, message, k, layers),
+        Modal::MfaPrompt {
+            who,
+            location,
+            geo,
+            time,
+            status,
+            busy,
+            ..
+        } => mfa_prompt_dialog(
+            who,
+            location,
+            geo.as_ref(),
+            time,
+            status.as_deref(),
+            *busy,
+            k,
+            layers,
+        ),
+        Modal::QrPick { usable, .. } => qr_pick_dialog(state, usable, k, layers),
+        Modal::QrConfirm {
+            name,
+            location,
+            geo,
+            time,
+            status,
+            busy,
+            ..
+        } => qr_confirm_dialog(
+            name,
+            location,
+            geo.as_ref(),
+            time.as_deref(),
+            status.as_deref(),
+            *busy,
+            k,
+            layers,
+        ),
+        Modal::Info { title, message } => info_dialog(title, message, k, layers),
+        Modal::Error {
+            title,
+            message,
+            details,
+            show_details,
+        } => error_dialog(title, message, details.as_deref(), *show_details, k, layers),
     }
 }
 
@@ -341,6 +400,397 @@ fn confirm_remove_dialog(
         .on_close(|s: &mut State| s.close_modal())
         .child(body)
         .footer(footer(cancel, remove))
+        .build(k, layers);
+}
+
+fn login_busy_dialog(k: &Kit, layers: &mut Vec<El>) {
+    let message = row()
+        .w_full()
+        .gap(10.0)
+        .items_start()
+        .child(
+            Spinner::new()
+                .size(18.0)
+                .color(k.c.icon_muted)
+                .essential(true)
+                .build(k)
+                .mt(1.0),
+        )
+        .child(
+            text("A browser window is open. Sign in to Riot there — this dialog finishes automatically once you're signed in.")
+                .key("login-busy-message")
+                .font(BODY)
+                .color(k.c.text_base)
+                .wrap()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+    let body = col()
+        .w_full()
+        .gap(10.0)
+        .items_start()
+        .child(message)
+        .child(
+            text("Riot requires email-based 2FA to be enabled on the account before Riot Mobile can be activated.")
+                .key("login-busy-note")
+                .font(SMALL)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    let cancel = cancel_button(k).key("login-cancel");
+    Dialog::new("login-busy", "Add via Riot login")
+        .description("Enable Riot Mobile on this account from your desktop.")
+        .open(true)
+        .width(DIALOG_WIDTH)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .click_outside(false)
+        .on_close(|s: &mut State| s.close_modal())
+        .child(body)
+        .footer(row().gap(8.0).child(cancel))
+        .build(k, layers);
+}
+
+fn working_dialog(title: &str, message: &str, k: &Kit, layers: &mut Vec<El>) {
+    let body = row()
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(
+            Spinner::new()
+                .size(18.0)
+                .color(k.c.icon_muted)
+                .essential(true)
+                .build(k),
+        )
+        .child(
+            text(message.to_string())
+                .key("working-message")
+                .font(BODY)
+                .color(k.c.text_base)
+                .wrap()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+    Dialog::new("working", title.to_string())
+        .open(true)
+        .width(DIALOG_WIDTH)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .close_button(false)
+        .click_outside(false)
+        .on_close(|_: &mut State| {})
+        .child(body)
+        .build(k, layers);
+}
+
+fn info_dialog(title: &str, message: &str, k: &Kit, layers: &mut Vec<El>) {
+    let body = col().w_full().gap(DIALOG_BODY_GAP).items_start().child(
+        text(message.to_string())
+            .key("info-message")
+            .font(BODY)
+            .color(k.c.text_base)
+            .wrap()
+            .w_full(),
+    );
+    let close = action_button("Close", ButtonVariant::Submit)
+        .on_press(|s: &mut State| s.close_modal())
+        .build(k)
+        .key("info-close");
+    Dialog::new("info", title.to_string())
+        .open(true)
+        .width(DIALOG_WIDTH)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .on_close(|s: &mut State| s.close_modal())
+        .child(body)
+        .footer(row().gap(8.0).child(close))
+        .build(k, layers);
+}
+
+fn error_dialog(
+    title: &str,
+    message: &str,
+    details: Option<&str>,
+    show_details: bool,
+    k: &Kit,
+    layers: &mut Vec<El>,
+) {
+    let mut body = col().w_full().gap(DIALOG_BODY_GAP).items_start().child(
+        text(message.to_string())
+            .key("error-message")
+            .font(BODY)
+            .color(k.c.text_base)
+            .wrap()
+            .w_full(),
+    );
+    if let Some(details) = details {
+        let toggle = action_button(
+            if show_details {
+                "Hide details"
+            } else {
+                "Show details"
+            },
+            ButtonVariant::Ghost,
+        )
+        .on_press(|s: &mut State| s.toggle_error_details())
+        .build(k)
+        .key("error-toggle-details");
+        body = body.child(toggle);
+        if show_details {
+            body = body.child(mono_box(details, k, "error-details"));
+        }
+    }
+    let close = action_button("Close", ButtonVariant::Submit)
+        .on_press(|s: &mut State| s.close_modal())
+        .build(k)
+        .key("error-close");
+    let footer = if details.is_some() {
+        let copy = action_button("Copy details", ButtonVariant::Ghost)
+            .icon(&ic::COPY)
+            .on_press(|s: &mut State, tx: &mut Tx| s.copy_error_details(tx))
+            .build(k)
+            .key("error-copy-details");
+        spread_footer(copy, close)
+    } else {
+        row().gap(8.0).child(close)
+    };
+    Dialog::alert("error", title.to_string())
+        .open(true)
+        .width(DIALOG_WIDTH)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .on_close(|s: &mut State| s.close_modal())
+        .child(body)
+        .footer(footer)
+        .build(k, layers);
+}
+
+fn mfa_prompt_dialog(
+    who: &str,
+    location: &str,
+    geo: Option<&(String, String)>,
+    time: &str,
+    status: Option<&str>,
+    busy: bool,
+    k: &Kit,
+    layers: &mut Vec<El>,
+) {
+    let mut location_row = row().w_full().gap(8.0).items_center().child(
+        text(location.to_string())
+            .key("mfa-location")
+            .font(BODY)
+            .color(k.c.text_muted)
+            .wrap()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0),
+    );
+    if let Some((lat, lon)) = geo {
+        if let Some(url) = mobile::maps_url(lat, lon) {
+            location_row = location_row.child(
+                Link::new("View map")
+                    .href(url)
+                    .control_size(ControlSize::Small)
+                    .build(k)
+                    .key("mfa-map"),
+            );
+        }
+    }
+    let mut body = col()
+        .w_full()
+        .gap(8.0)
+        .items_start()
+        .child(
+            text(who.to_string())
+                .key("mfa-who")
+                .font(TextStyle::new(15.0, 600.0).lh(20.0).tracking(-0.1))
+                .color(k.c.text_base)
+                .wrap()
+                .w_full(),
+        )
+        .child(location_row)
+        .child(
+            text(time.to_string())
+                .key("mfa-time")
+                .font(SMALL)
+                .color(k.c.text_faint),
+        );
+    if let Some(status) = status {
+        body = body.child(
+            text(status.to_string())
+                .key("mfa-status")
+                .font(SMALL)
+                .color(k.c.warning.fg)
+                .wrap()
+                .w_full(),
+        );
+    }
+    let refuse = action_button("Refuse", ButtonVariant::Ghost)
+        .disabled(busy)
+        .on_press(|s: &mut State| s.respond_mfa(false))
+        .build(k)
+        .key("mfa-refuse");
+    let allow = action_button("Allow", ButtonVariant::Submit)
+        .disabled(busy)
+        .on_press(|s: &mut State| s.respond_mfa(true))
+        .build(k)
+        .key("mfa-allow");
+    Dialog::alert("mfa-prompt", "Login attempt")
+        .open(true)
+        .width(DIALOG_WIDTH)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .on_close(|s: &mut State| s.close_modal())
+        .child(body)
+        .footer(spread_footer(refuse, allow))
+        .build(k, layers);
+}
+
+fn qr_pick_labels(accounts: &[Account], usable: &[usize]) -> Vec<(usize, String)> {
+    let entries: Vec<(usize, String)> = usable
+        .iter()
+        .filter_map(|&index| {
+            accounts
+                .get(index)
+                .map(|account| (index, account.name.clone()))
+        })
+        .collect();
+    entries
+        .iter()
+        .map(|(index, name)| {
+            let duplicate = entries.iter().filter(|(_, other)| other == name).count() > 1;
+            if duplicate {
+                let tail = accounts
+                    .get(*index)
+                    .and_then(|account| account.puuid.as_deref())
+                    .map(|puuid| puuid.chars().take(6).collect::<String>())
+                    .filter(|tail| !tail.is_empty())
+                    .unwrap_or_else(|| (index + 1).to_string());
+                (*index, format!("{name}  ·  {tail}"))
+            } else {
+                (*index, name.clone())
+            }
+        })
+        .collect()
+}
+
+fn qr_pick_dialog(state: &State, usable: &[usize], k: &Kit, layers: &mut Vec<El>) {
+    let mut list = col().key("qr-pick-list").w_full().gap(6.0);
+    for (account_index, label) in qr_pick_labels(&state.accounts, usable) {
+        let button = Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Large)
+            .press_on_return(true)
+            .on_press(move |s: &mut State| s.pick_qr_account(account_index))
+            .build(k)
+            .w_full()
+            .key(format!("qr-pick-{account_index}"));
+        list = list.child(button);
+    }
+    let cancel = cancel_button(k).key("qr-pick-cancel");
+    Dialog::new("qr-pick", "Sign in with QR")
+        .description("Choose the account to sign in.")
+        .open(true)
+        .width(DIALOG_WIDTH)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .on_close(|s: &mut State| s.close_modal())
+        .child(list)
+        .footer(row().gap(8.0).child(cancel))
+        .build(k, layers);
+}
+
+fn qr_confirm_dialog(
+    name: &str,
+    location: &str,
+    geo: Option<&(String, String)>,
+    time: Option<&str>,
+    status: Option<&str>,
+    busy: bool,
+    k: &Kit,
+    layers: &mut Vec<El>,
+) {
+    let mut location_row = row().w_full().gap(8.0).items_center().child(
+        text(location.to_string())
+            .key("qr-location")
+            .font(BODY)
+            .color(k.c.text_muted)
+            .wrap()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0),
+    );
+    if let Some((lat, lon)) = geo {
+        if let Some(url) = mobile::maps_url(lat, lon) {
+            location_row = location_row.child(
+                Link::new("View map")
+                    .href(url)
+                    .control_size(ControlSize::Small)
+                    .build(k)
+                    .key("qr-map"),
+            );
+        }
+    }
+    let mut body = col()
+        .w_full()
+        .gap(8.0)
+        .items_start()
+        .child(
+            text(name.to_string())
+                .key("qr-confirm-name")
+                .font(TextStyle::new(15.0, 600.0).lh(20.0).tracking(-0.1))
+                .color(k.c.text_base)
+                .wrap()
+                .w_full(),
+        )
+        .child(location_row);
+    if let Some(time) = time {
+        body = body.child(
+            text(time.to_string())
+                .key("qr-time")
+                .font(SMALL)
+                .color(k.c.text_faint),
+        );
+    }
+    if let Some(status) = status {
+        body = body.child(
+            text(status.to_string())
+                .key("qr-status")
+                .font(SMALL)
+                .color(k.c.warning.fg)
+                .wrap()
+                .w_full(),
+        );
+    }
+    let cancel = action_button("Cancel", ButtonVariant::Ghost)
+        .disabled(busy)
+        .on_press(|s: &mut State| s.close_modal())
+        .build(k)
+        .key("qr-cancel");
+    let allow = action_button("Allow", ButtonVariant::Submit)
+        .disabled(busy)
+        .on_press(|s: &mut State| s.approve_qr_signin())
+        .build(k)
+        .key("qr-allow");
+    Dialog::alert("qr-confirm", "Approve this sign-in?")
+        .open(true)
+        .width(DIALOG_WIDTH)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .on_close(|s: &mut State| s.close_modal())
+        .child(body)
+        .footer(spread_footer(cancel, allow))
         .build(k, layers);
 }
 

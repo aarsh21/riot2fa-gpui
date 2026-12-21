@@ -26,7 +26,17 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
+      - name: Install NASM
+        uses: ilammy/setup-nasm@v1
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Build (release)
+        env:
+          RIOT2FA_FCM_API_KEY: ${{ secrets.RIOT2FA_FCM_API_KEY }}
         run: cargo build --release --locked
 
       - name: Name the binary
@@ -56,11 +66,33 @@ jobs:
 
             ## What's in this build
 
+            - **Android tab** for managing Riot Mobile 2FA from your desktop:
+              - **Add via Riot login** opens a separate Chromium login window
+                (stealth CDP settings), checks that email 2FA is already enabled,
+                activates Riot Mobile MFA, fetches the TOTP secret, optionally
+                verifies it, and registers this PC as a push device. Requires
+                Chrome or Chromium installed on the machine; set
+                `RIOT2FA_CHROME` to point at a specific executable.
+              - **Push login approvals** using Riot's Firebase Cloud Messaging
+                sender. Incoming login attempts show an Allow / Refuse prompt
+                with the account, time and location (resolved through
+                OpenStreetMap when coordinates are present, with a Google Maps
+                link). The window is brought forward even when hidden to the
+                tray. Push credentials are stored owner-only in
+                `<config>/Riot2FA-Rune/fcm_credentials.json`. If the release
+                build did not receive the FCM API key secret, codes and QR
+                sign-in still work but push approval is marked unavailable.
+              - **QR sign-in** briefly hides the window, captures the screens,
+                decodes a Riot sign-in QR from the Riot client, lets you choose
+                a saved account, confirms the location/time, and approves the
+                sign-in using the account's saved Riot session.
             - Local Riot account TOTP codes (HMAC-SHA256, 6 digits, 30 seconds)
               with masked reveal, verified copy, and auto-clearing secret
               clipboard writes.
             - Manual Base32/otpauth account add, `RIOT2FA1-...` share-code
               import and export with explicit warnings, and confirmed removal.
+              Share codes carry saved Riot session fields so another install can
+              reuse push and QR sign-in, matching the original Python app.
             - AES-256-GCM encrypted vault in
               `<platform config dir>/Riot2FA-Rune/accounts.json`, with the
               32-byte key stored in the system credential store (Windows
@@ -68,36 +100,29 @@ jobs:
               Service over D-Bus on Linux). A persistent, unlocked credential
               store is required; ephemeral stores and `RUNE_CREDENTIALS=memory`
               are refused. The app never overwrites a vault it cannot decrypt.
-            - Automatic migration of only an existing plaintext Rune vault on
-              load; if keyring access, key creation, encryption, or writing
-              fails, the original file is left unchanged. The previous
-              GPUI/Python `Riot2FA/accounts.json` file is never read, imported,
-              migrated, or modified; move accounts with `RIOT2FA1-...` share
-              codes.
-            - Recovery: unlock or restore the system credential store and use
-              Try again. There is no password-based recovery key; if the key is
-              lost, restore accounts from previously exported share codes into a
-              fresh vault after moving the unreadable file aside. Failed saves
-              leave the vault and in-memory list unchanged.
+              Code seeds, Riot IDs, SSO cookies and access tokens are all stored
+              inside the ciphertext.
             - Native tray controls (Show, Hide, Quit): closing the window closes
               it to the tray while a tray host is shown. If no tray host is
               available, closing quits instead of hiding the app where it cannot
               be reopened; if the host disappears, the window is shown again.
               Hiding re-masks revealed codes and closes secret/share dialogs.
+              Push prompts still appear from the tray and raise the window.
             - Once-per-desktop-launch check of the latest stable GitHub release.
               It sends no account data, fails silently offline, and only offers
               a View release link to the official GitHub release page; it never
-              downloads or installs updates. Headless runs are offline.
-            - A Riot Mobile setup guide for the official phone-only handoff:
-              enable email MFA first, install and sign in to the official Riot
-              Mobile app on your phone with the same Riot account, choose
-              Activate next to Riot Mobile, and scan the QR code with the
-              official phone app. Desktop TOTP codes are separate; this app does
-              not enroll, access sessions, call private APIs, emulate a phone,
-              receive push requests, capture or approve QR sign-ins, or bypass
-              anything. Account data stays local; the only browser actions are
-              opening the Riot Account page and, on View release, the fixed
-              GitHub release page.
+              downloads or installs updates. Headless runs stay offline and make
+              no network requests.
+            - Two tabs, Codes and Android. The Android tab also includes an
+              official phone app setup guide at the bottom: enable email MFA
+              first, install and sign in to the official Riot Mobile app on your
+              phone with the same Riot account, choose Activate next to Riot
+              Mobile, and scan the QR code with the official phone app.
+
+            Only use accounts you own and control, and enable email-based 2FA
+            first. Account data stays local; Android features contact Riot's
+            account/auth endpoints, Firebase/Google FCM, and OpenStreetMap only
+            for the actions you trigger.
 
             ## Platform status
 

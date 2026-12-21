@@ -1,0 +1,4 @@
+[
+  { "t": 0.15, "type": "tap", "key": "tab-android" },
+  { "t": 0.55, "type": "scroll", "key": "android-scroll", "dy": -1600, "dur": 0.45 }
+]

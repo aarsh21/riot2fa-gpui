@@ -1,4 +1,0 @@
-[
-  { "t": 0.15, "type": "tap", "key": "tab-riot-mobile" },
-  { "t": 0.55, "type": "scroll", "key": "mobile-scroll", "dy": -460, "dur": 0.35 }
-]
