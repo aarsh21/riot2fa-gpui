@@ -1,8 +1,13 @@
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::network::Cookie;
+use chromiumoxide::detection::{default_executable, DetectionOptions};
+use chromiumoxide::Page;
 use futures::StreamExt;
+use rune::Waker;
 
 use crate::riot_api::{Cookies, SSO_COOKIE_NAMES};
 
@@ -11,6 +16,70 @@ pub struct Session {
     pub sso: Cookies,
     pub sso_expires: Option<i64>,
     pub csrf: String,
+}
+
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginStage {
+    Opening,
+    SigningIn,
+    Linking,
+    Cancelled,
+}
+
+#[derive(Clone)]
+pub struct LoginProgress {
+    stage: Arc<Mutex<LoginStage>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl LoginProgress {
+    pub fn new(waker: Arc<Mutex<Option<Waker>>>) -> Self {
+        Self {
+            stage: Arc::new(Mutex::new(LoginStage::Opening)),
+            waker,
+        }
+    }
+
+    pub fn stage(&self) -> LoginStage {
+        *self.stage.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub fn advance(&self, next: LoginStage) -> bool {
+        {
+            let mut stage = self.stage.lock().unwrap_or_else(|err| err.into_inner());
+            if *stage == LoginStage::Cancelled {
+                return false;
+            }
+            *stage = next;
+        }
+        let waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        if let Some(waker) = waker {
+            waker();
+        }
+        true
+    }
+
+    pub fn cancel(&self) -> bool {
+        let mut stage = self.stage.lock().unwrap_or_else(|err| err.into_inner());
+        if *stage == LoginStage::Linking {
+            return false;
+        }
+        *stage = LoginStage::Cancelled;
+        true
+    }
+}
+
+#[derive(Debug)]
+pub enum LoginError {
+    NoBrowser,
+    TimedOut,
+    Browser(String),
 }
 
 const REMEMBER_JS: &str = r#"
@@ -54,21 +123,22 @@ const STEALTH_ARGS: &[&str] = &[
     "--use-mock-keychain",
     "--lang=en-US",
     "--disable-blink-features=AutomationControlled",
+    "--window-size=520,840",
 ];
 
-pub fn login(cancelled: impl Fn() -> bool + Send + 'static) -> Result<Option<Session>, String> {
+pub fn login(progress: &LoginProgress) -> Result<Option<Session>, LoginError> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
-        .map_err(|e| e.to_string())?;
-    rt.block_on(login_async(cancelled, Duration::from_secs(600)))
+        .map_err(|err| LoginError::Browser(err.to_string()))?;
+    rt.block_on(login_async(progress, SIGN_IN_TIMEOUT))
 }
 
-fn chrome_executable() -> Option<String> {
+fn chrome_executable() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("RIOT2FA_CHROME") {
         if !path.is_empty() {
-            return Some(path);
+            return Some(path.into());
         }
     }
     #[cfg(target_os = "macos")]
@@ -78,7 +148,7 @@ fn chrome_executable() -> Option<String> {
             "/Applications/Chromium.app/Contents/MacOS/Chromium",
         ] {
             if std::path::Path::new(candidate).exists() {
-                return Some(candidate.to_string());
+                return Some(candidate.into());
             }
         }
     }
@@ -91,17 +161,22 @@ fn chrome_executable() -> Option<String> {
             "/snap/bin/chromium",
         ] {
             if std::path::Path::new(candidate).exists() {
-                return Some(candidate.to_string());
+                return Some(candidate.into());
             }
         }
     }
-    None
+    default_executable(DetectionOptions {
+        msedge: true,
+        unstable: false,
+    })
+    .ok()
 }
 
 async fn login_async(
-    cancelled: impl Fn() -> bool,
+    progress: &LoginProgress,
     timeout: Duration,
-) -> Result<Option<Session>, String> {
+) -> Result<Option<Session>, LoginError> {
+    let executable = chrome_executable().ok_or(LoginError::NoBrowser)?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -109,65 +184,86 @@ async fn login_async(
     let user_data =
         std::env::temp_dir().join(format!("riot2fa_pw_{}_{}", std::process::id(), stamp));
     let _ = std::fs::create_dir_all(&user_data);
-
-    let mut builder = BrowserConfig::builder()
-        .with_head()
-        .viewport(None::<chromiumoxide::handler::viewport::Viewport>)
-        .disable_default_args()
-        .args(STEALTH_ARGS.iter().copied())
-        .user_data_dir(&user_data);
-    #[cfg(not(windows))]
-    {
-        builder = builder.no_sandbox();
-    }
-    if let Some(exe) = chrome_executable() {
-        builder = builder.chrome_executable(exe);
-    }
-    let config = match builder.build() {
-        Ok(config) => config,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&user_data);
-            return Err(err.to_string());
-        }
-    };
-
-    let (mut browser, mut handler) = match Browser::launch(config).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&user_data);
-            return Err(err.to_string());
-        }
-    };
-    let handler_task = tokio::spawn(async move { while handler.next().await.is_some() {} });
-
-    let result = run_flow(&browser, &cancelled, timeout).await;
-
-    let _ = browser.close().await;
-    handler_task.abort();
+    let result = run_browser(executable, &user_data, progress, timeout).await;
     let _ = std::fs::remove_dir_all(&user_data);
     result
 }
 
-async fn run_flow(
-    browser: &Browser,
-    cancelled: &impl Fn() -> bool,
+async fn run_browser(
+    executable: PathBuf,
+    user_data: &Path,
+    progress: &LoginProgress,
     timeout: Duration,
-) -> Result<Option<Session>, String> {
+) -> Result<Option<Session>, LoginError> {
+    let builder = BrowserConfig::builder()
+        .with_head()
+        .viewport(None::<chromiumoxide::handler::viewport::Viewport>)
+        .disable_default_args()
+        .args(STEALTH_ARGS.iter().copied())
+        .chrome_executable(executable)
+        .user_data_dir(user_data);
+    #[cfg(not(windows))]
+    let builder = builder.no_sandbox();
+    let config = builder.build().map_err(LoginError::Browser)?;
+    let (mut browser, mut handler) = Browser::launch(config)
+        .await
+        .map_err(|err| LoginError::Browser(err.to_string()))?;
+    let mut handler_task = tokio::spawn(async move { while handler.next().await.is_some() {} });
+
+    let cancelled = async {
+        while progress.stage() != LoginStage::Cancelled {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let result = tokio::select! {
+        session = sign_in(&browser, progress) => session,
+        _ = cancelled => Ok(None),
+        _ = &mut handler_task => Ok(None),
+        _ = tokio::time::sleep(timeout) => Err(LoginError::TimedOut),
+    };
+
+    if matches!(browser.try_wait(), Ok(None)) {
+        let _ = tokio::time::timeout(Duration::from_secs(3), browser.close()).await;
+    }
+    if tokio::time::timeout(Duration::from_secs(3), browser.wait())
+        .await
+        .is_err()
+    {
+        let _ = browser.kill().await;
+    }
+    handler_task.abort();
+    result
+}
+
+async fn open_page(browser: &Browser) -> Result<Page, LoginError> {
     let page = browser
         .new_page("about:blank")
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|err| LoginError::Browser(err.to_string()))?;
+    for other in browser.pages().await.unwrap_or_default() {
+        if other.target_id() != page.target_id() {
+            let _ = other.close().await;
+        }
+    }
+    Ok(page)
+}
+
+async fn sign_in(
+    browser: &Browser,
+    progress: &LoginProgress,
+) -> Result<Option<Session>, LoginError> {
+    let page = open_page(browser).await?;
     let _ = page.evaluate_on_new_document(REMEMBER_JS).await;
     let _ = page.goto("https://account.riotgames.com/").await;
+    progress.advance(LoginStage::SigningIn);
 
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
+    loop {
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        if cancelled() {
-            return Ok(None);
-        }
         let cookies = match page.get_cookies().await {
             Ok(cookies) => cookies,
+            Err(_) if browser.get_page(page.target_id().clone()).await.is_err() => {
+                return Ok(None);
+            }
             Err(_) => continue,
         };
         let acc = jar_for_host(&cookies, "account.riotgames.com");
@@ -192,7 +288,6 @@ async fn run_flow(
             }));
         }
     }
-    Ok(None)
 }
 
 fn domain_matches(cookie_domain: &str, host: &str) -> bool {

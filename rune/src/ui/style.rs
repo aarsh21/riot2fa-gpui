@@ -1,5 +1,7 @@
-use rune::{Color, El, Icon, Shadow, TextStyle};
-use rune_kit::Kit;
+use std::sync::OnceLock;
+
+use rune::{Color, Curve, Easing, El, Icon, Shadow, Spring, SpringPair, TextStyle, Transition};
+use rune_kit::{CheckboxColors, Kit, StateColors};
 
 pub fn group_seed(seed: &str) -> String {
     let mut out = String::with_capacity(seed.len() + seed.len() / 4);
@@ -18,26 +20,78 @@ pub fn brand_red() -> Color {
     Color::srgb(0xd9363e)
 }
 
-pub const APP_TITLE: TextStyle = TextStyle::new(17.0, 620.0).lh(22.0).tracking(-0.2);
-pub const APP_SUBTITLE: TextStyle = TextStyle::new(11.0, 450.0).lh(15.0).tracking(0.04);
-pub const PAGE_TITLE: TextStyle = TextStyle::new(15.0, 600.0).lh(20.0).tracking(-0.12);
-pub const ROW_NAME: TextStyle = TextStyle::new(14.0, 540.0).lh(20.0).tracking(-0.06);
-pub const SECTION: TextStyle = TextStyle::new(13.0, 540.0).lh(16.0).tracking(-0.04);
-pub const BODY: TextStyle = TextStyle::new(12.5, 440.0).lh(19.0).tracking(-0.02);
-pub const SMALL: TextStyle = TextStyle::new(11.0, 450.0).lh(16.0).tracking(0.04);
-pub const OVERLINE: TextStyle = TextStyle::new(10.5, 560.0).lh(14.0).tracking(0.09);
-pub const CODE: TextStyle = TextStyle::new(27.0, 560.0).mono().lh(32.0).tracking(0.9);
-pub const TIMER: TextStyle = TextStyle::new(11.0, 500.0).mono().lh(16.0).tracking(0.02);
-pub const SECRET_MONO: TextStyle = TextStyle::new(11.0, 450.0).mono().lh(16.0).tracking(0.5);
-pub const CODE_BOX: TextStyle = TextStyle::new(12.0, 450.0).mono().lh(18.0).tracking(0.1);
-pub const STEP_NUMBER: TextStyle = TextStyle::new(11.0, 600.0).lh(14.0).tracking(0.02);
-pub const STEP_TITLE: TextStyle = TextStyle::new(13.5, 540.0).lh(19.0).tracking(-0.05);
+pub fn kit() -> &'static Kit {
+    static KITS: [OnceLock<Kit>; 2] = [const { OnceLock::new() }; 2];
+    KITS[usize::from(rune::theme::blends_srgb())].get_or_init(|| {
+        let mut k = rune_theme_opencode::kit(true).clone();
+        let tone = |ink: u32| {
+            let ink = Color::srgb(ink);
+            StateColors {
+                bg: rune_kit::over(k.alpha(ink, 0.08), k.c.layer_01),
+                fg: ink,
+                border: rune_kit::over(k.alpha(ink, 0.18), k.c.layer_01),
+                icon: ink,
+            }
+        };
+        let (success, warning, danger, info) = (
+            tone(0x6cc495),
+            tone(0xe3b265),
+            tone(0xf0837f),
+            tone(0xa9b4c4),
+        );
+        k.c.success = success;
+        k.c.warning = warning;
+        k.c.danger = danger;
+        k.c.info = info;
+        k.metrics.checkbox = Some(CheckboxColors {
+            fill: k.c.text_base,
+            border: k.c.text_base,
+            mark: k.c.page,
+            unchecked_border: Some(k.c.border_strong),
+            ..CheckboxColors::kit(&k)
+        });
+        k.motion = k
+            .motion
+            .hover_motion(Curve::tween(0.12, EASE_OUT), Curve::tween(0.18, EASE_OUT));
+        k
+    })
+}
 
-pub static ANDROID: Icon = Icon {
-    name: "android",
-    view: 20.0,
-    body: r#"<path d="M6.2 8.2H13.8V13.2C13.8 14.5 12.7 15.5 11.4 15.5H8.6C7.3 15.5 6.2 14.5 6.2 13.2V8.2Z" stroke="currentColor"/><path d="M6.2 8.2C6.2 6 8 4.3 10 4.3C12 4.3 13.8 6 13.8 8.2" stroke="currentColor"/><path d="M8.2 3.2L7.2 4.6M11.8 3.2L12.8 4.6" stroke="currentColor" stroke-linecap="round"/><circle cx="8.4" cy="9.8" r="0.8" fill="currentColor"/><circle cx="11.6" cy="9.8" r="0.8" fill="currentColor"/>"#,
-};
+pub const EASE_OUT: Easing = Easing::cubic(0.23, 1.0, 0.32, 1.0);
+const PRESS_SCALE: f32 = 0.97;
+
+pub fn pressable(control: El) -> El {
+    control
+        .press_scale(PRESS_SCALE)
+        .press_motion(Curve::tween(0.1, EASE_OUT), Curve::tween(0.16, EASE_OUT))
+}
+
+pub fn swap() -> Transition {
+    Transition::blur_replace().springs(SpringPair::new(
+        Spring::new(0.2, 0.0),
+        Spring::new(0.14, 0.0),
+    ))
+}
+
+pub fn from_bottom() -> Transition {
+    Transition::offset(0.0, 16.0)
+        .combined(Transition::scale(0.97))
+        .springs(SpringPair::new(
+            Spring::new(0.3, 0.0),
+            Spring::new(0.18, 0.0),
+        ))
+}
+
+pub const APP_TITLE: TextStyle = TextStyle::new(14.0, 600.0).lh(20.0).tracking(-0.12);
+pub const PAGE_TITLE: TextStyle = TextStyle::new(16.0, 600.0).lh(22.0).tracking(-0.2);
+pub const ROW_NAME: TextStyle = TextStyle::new(13.5, 520.0).lh(20.0).tracking(-0.06);
+pub const SECTION: TextStyle = TextStyle::new(13.0, 560.0).lh(18.0).tracking(-0.05);
+pub const BODY: TextStyle = TextStyle::new(13.0, 420.0).lh(20.0).tracking(-0.03);
+pub const SMALL: TextStyle = TextStyle::new(12.0, 430.0).lh(17.0).tracking(-0.01);
+pub const CODE: TextStyle = TextStyle::new(21.0, 500.0).mono().lh(28.0).tracking(0.2);
+pub const TIMER: TextStyle = TextStyle::new(12.0, 450.0).mono().lh(17.0);
+pub const CODE_BOX: TextStyle = TextStyle::new(12.5, 450.0).mono().lh(20.0).tracking(0.1);
+pub const STEP_NUMBER: TextStyle = TextStyle::new(12.0, 500.0).mono().lh(20.0);
 
 pub static QR_SCAN: Icon = Icon {
     name: "qr-scan",
@@ -62,22 +116,39 @@ pub fn card(k: &Kit) -> El {
         .box_shadow(inset_ring(k))
 }
 
-pub fn divider(k: &Kit) -> El {
-    rune::el().w_full().h(0.5).fill(k.c.border_base)
-}
-
-pub fn brand_mark(k: &Kit, size: f32) -> El {
-    let radius = size * 0.28;
+pub fn brand_mark(size: f32) -> El {
     rune::el()
         .size(size, size)
-        .radius(radius)
+        .radius(size * 0.28)
         .fill(brand_red())
         .center()
-        .box_shadow(Shadow {
-            y: 4.0,
-            blur: 12.0,
-            color: k.alpha(brand_red(), 0.24),
-            ..Shadow::default()
-        })
-        .child(rune::icon(&rune_theme_opencode::icons::SHIELD, size * 0.56).color(Color::WHITE))
+        .child(rune::icon(&rune_theme_opencode::icons::SHIELD, size * 0.6).color(Color::WHITE))
+        .a11y_hidden()
+}
+
+pub fn countdown_ring(k: &Kit, size: f32, remaining: f32, ink: Color) -> El {
+    let remaining = remaining.clamp(0.0, 1.0);
+    let track = k.c.layer_03;
+    rune::el()
+        .size(size, size)
+        .radius(size * 0.5)
+        .fill(track)
+        .conic_gradient(
+            [0.5, 0.5],
+            0.0,
+            [
+                (0.0, ink),
+                (remaining, ink),
+                (remaining, track),
+                (1.0, track),
+            ],
+        )
+        .center()
+        .child(
+            rune::el()
+                .size(size - 5.0, size - 5.0)
+                .radius((size - 5.0) * 0.5)
+                .fill(k.c.page),
+        )
+        .a11y_hidden()
 }

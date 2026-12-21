@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -7,9 +6,10 @@ use rune::{CopyError, Key, KeyEvent, Latest, SecretCopy, SecretState, TextEdit, 
 use serde_json::Value;
 
 use crate::fcm::{self, FcmEvent, FcmStatus, Push, TokenHandle};
+use crate::login::{LoginProgress, LoginStage};
 use crate::mobile::{
-    self, FlowError, GeocodeOutcome, LoginOutcome, MfaResponseOutcome, PushRegisterOutcome,
-    QrApproveOutcome, QrInfoData, QrInfoOutcome, QrScanOutcome,
+    self, Approvals, FlowAction, FlowError, GeocodeOutcome, LoginOutcome, MfaResponseOutcome,
+    PushRegisterOutcome, QrApproveOutcome, QrInfoData, QrInfoOutcome, QrScanOutcome,
 };
 use crate::totp;
 use crate::vault::{self, Account};
@@ -39,6 +39,14 @@ impl Tab {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PromptPhase {
+    Waiting,
+    Answering { approve: bool },
+    Failed(String),
+    Expired,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Modal {
     AddManual,
     Import,
@@ -53,7 +61,15 @@ pub enum Modal {
         index: usize,
         error: Option<String>,
     },
-    LoginBusy,
+    Login {
+        stage: LoginStage,
+    },
+    Linked {
+        name: String,
+        approvals: Approvals,
+        short_session: bool,
+        warn: Option<String>,
+    },
     Working {
         title: String,
         message: String,
@@ -68,8 +84,7 @@ pub enum Modal {
         geo: Option<(String, String)>,
         location_id: u64,
         time: String,
-        status: Option<String>,
-        busy: bool,
+        phase: PromptPhase,
     },
     QrPick {
         usable: Vec<usize>,
@@ -86,7 +101,6 @@ pub enum Modal {
         geo: Option<(String, String)>,
         location_id: u64,
         time: Option<String>,
-        status: Option<String>,
         busy: bool,
     },
     Info {
@@ -98,6 +112,7 @@ pub enum Modal {
         message: String,
         details: Option<String>,
         show_details: bool,
+        action: Option<FlowAction>,
     },
 }
 
@@ -152,14 +167,15 @@ enum PendingSave {
     Remove(String),
     Login {
         name: String,
+        seed: String,
         warn: Option<String>,
-        push_note: String,
-        session_scoped: bool,
+        approvals: Approvals,
+        short_session: bool,
     },
     QrSession(QrAfterSave),
     PushSession {
         name: String,
-        note: String,
+        approvals: Approvals,
     },
 }
 
@@ -271,8 +287,9 @@ pub struct State {
     pub fcm_status: FcmStatus,
     pub login_busy: bool,
     pub qr_busy: bool,
+    pub phone_guide_open: bool,
     fcm: FcmRuntime,
-    login_cancel: Arc<AtomicBool>,
+    login: LoginProgress,
     login_job: Latest<LoginOutcome>,
     qr_scan_job: Latest<QrScanOutcome>,
     qr_info_job: Latest<QrInfoOutcome>,
@@ -339,8 +356,9 @@ impl State {
             fcm_status: FcmStatus::Unavailable("Push listener is not running.".to_string()),
             login_busy: false,
             qr_busy: false,
+            phone_guide_open: false,
             fcm: FcmRuntime::idle(),
-            login_cancel: Arc::new(AtomicBool::new(false)),
+            login: LoginProgress::new(Arc::default()),
             login_job: Latest::default(),
             qr_scan_job: Latest::default(),
             qr_info_job: Latest::default(),
@@ -461,19 +479,36 @@ impl State {
             message: error.message,
             details: error.details,
             show_details: false,
+            action: error.action,
         });
     }
 
-    fn finish_push_registration(&mut self, name: &str, note: &str) {
-        let message = format!("Added {name}{note}");
-        if self.modal.is_none() {
-            self.modal = Some(Modal::Info {
-                title: "Imported".to_string(),
-                message,
-            });
-        } else {
-            self.show_toast(ToastKind::Success, format!("Imported {name}"));
+    fn finish_push_registration(&mut self, name: &str, approvals: Approvals) {
+        match approvals {
+            Ok(()) => self.show_toast(
+                ToastKind::Success,
+                format!("Sign-in approvals are on for {name}"),
+            ),
+            Err(reason) => self.show_info_modal(
+                "Sign-in approvals are off",
+                format!("{name} was imported and its codes work. {reason}"),
+            ),
         }
+    }
+
+    fn unsaved_login_error(name: &str, seed: &str, reason: &str) -> FlowError {
+        FlowError::with_details(
+            "Copy this secret key now",
+            format!(
+                "Riot turned on 2FA for {name}, but the account couldn't be saved here. Copy the secret key and keep it safe, or you may lose access. {reason}"
+            ),
+            format!("Secret key: {seed}"),
+        )
+    }
+
+    fn show_unsaved_login(&mut self, name: &str, seed: &str, reason: &str) {
+        self.show_error_modal(Self::unsaved_login_error(name, seed, reason));
+        self.toggle_error_details();
     }
 
     fn start_push_registration(&mut self, index: usize, name: String) {
@@ -509,18 +544,18 @@ impl State {
             PendingSave::Login {
                 name,
                 warn,
-                push_note,
-                session_scoped,
+                approvals,
+                short_session,
+                ..
             } => {
                 self.clear_modal_fields();
                 self.login_busy = false;
-                let message = mobile::login_success_message(
-                    &name,
-                    warn.as_deref(),
-                    &push_note,
-                    session_scoped,
-                );
-                self.show_info_modal("Success", message);
+                self.modal = Some(Modal::Linked {
+                    name,
+                    approvals,
+                    short_session,
+                    warn,
+                });
             }
             PendingSave::QrSession(after) => {
                 self.clear_modal_fields();
@@ -548,8 +583,8 @@ impl State {
                     QrAfterSave::Error(error) => self.show_error_modal(error),
                 }
             }
-            PendingSave::PushSession { name, note } => {
-                self.finish_push_registration(&name, &note);
+            PendingSave::PushSession { name, approvals } => {
+                self.finish_push_registration(&name, approvals);
             }
         }
     }
@@ -575,10 +610,10 @@ impl State {
                 Some(Modal::ConfirmRemove { error, .. }) => *error = Some(message),
                 _ => self.show_toast(ToastKind::Error, message),
             },
-            PendingSave::Login { .. } => {
+            PendingSave::Login { name, seed, .. } => {
                 self.login_busy = false;
                 self.clear_modal_fields();
-                self.show_error_modal(FlowError::new("Couldn't save your account", message));
+                self.show_unsaved_login(name, seed, &message);
             }
             PendingSave::QrSession(_) => {
                 self.qr_busy = false;
@@ -782,11 +817,16 @@ impl State {
             return;
         }
         match &self.modal {
-            Some(Modal::LoginBusy) => {
-                self.login_cancel.store(true, Ordering::Relaxed);
+            Some(Modal::Login { .. }) => {
+                if !self.login.cancel() {
+                    return;
+                }
                 self.login_busy = false;
             }
-            Some(Modal::MfaPrompt { busy: true, .. })
+            Some(Modal::MfaPrompt {
+                phase: PromptPhase::Answering { .. },
+                ..
+            })
             | Some(Modal::QrConfirm { busy: true, .. })
             | Some(Modal::Working { .. }) => return,
             _ => {}
@@ -904,7 +944,8 @@ impl State {
             Ok(code) => {
                 self.cancel_pending_secret_copy();
                 self.toast = None;
-                tx.copy_then(code, move |state: &mut State, result, _tx| {
+                tx.copy_then(code, move |state: &mut State, result, tx| {
+                    tx.animated();
                     state.finish_code_copy(&seed, &name, result);
                 });
             }
@@ -1143,10 +1184,13 @@ impl State {
         };
         let details = details.clone();
         self.toast = None;
-        tx.copy_then(details, |state: &mut State, result, _tx| match result {
-            Ok(()) => state.show_toast(ToastKind::Success, "Copied error details"),
-            Err(CopyError::Superseded) => {}
-            Err(_) => state.show_toast(ToastKind::Error, "Couldn't copy the error details."),
+        tx.copy_then(details, |state: &mut State, result, tx| {
+            tx.animated();
+            match result {
+                Ok(()) => state.show_toast(ToastKind::Success, "Copied error details"),
+                Err(CopyError::Superseded) => {}
+                Err(_) => state.show_toast(ToastKind::Error, "Couldn't copy the error details."),
+            }
         });
     }
 
@@ -1206,18 +1250,34 @@ impl State {
         }
         self.menu_open = None;
         self.clear_modal_fields();
-        self.login_busy = true;
-        self.login_cancel.store(false, Ordering::Relaxed);
-        self.modal = Some(Modal::LoginBusy);
-        let cancel = self.login_cancel.clone();
+        let progress = LoginProgress::new(self.fcm.waker.clone());
+        self.show_login(progress.clone());
         let token = self.fcm.token();
-        self.login_job.request((), move |_| {
-            mobile::run_login(move || cancel.load(Ordering::Relaxed), token)
+        self.login_job
+            .request((), move |_| mobile::run_login(&progress, token));
+    }
+
+    pub fn show_login(&mut self, progress: LoginProgress) {
+        self.login_busy = true;
+        self.modal = Some(Modal::Login {
+            stage: progress.stage(),
         });
-        self.show_toast(
-            ToastKind::Success,
-            "A browser window opened — sign in there to continue",
-        );
+        self.login = progress;
+    }
+
+    pub fn is_linking(&self) -> bool {
+        self.login_busy && self.login.stage() == LoginStage::Linking
+    }
+
+    fn resolve_login_stage(&mut self) -> bool {
+        let current = self.login.stage();
+        match &mut self.modal {
+            Some(Modal::Login { stage }) if *stage != current => {
+                *stage = current;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn resolve_login_job(&mut self) -> bool {
@@ -1241,25 +1301,24 @@ impl State {
                 account,
                 name,
                 warn,
-                push_note,
+                approvals,
             } => {
-                let session_scoped = mobile::session_is_scoped(&account);
+                let short_session = mobile::session_is_scoped(&account);
+                let seed = account.seed.clone();
                 let mut next = self.accounts.clone();
                 next.push(account);
                 if let Err(err) = self.queue_save(
                     next,
                     PendingSave::Login {
-                        name,
+                        name: name.clone(),
+                        seed: seed.clone(),
                         warn,
-                        push_note,
-                        session_scoped,
+                        approvals,
+                        short_session,
                     },
                 ) {
                     self.clear_modal_fields();
-                    self.show_error_modal(FlowError::new(
-                        "Couldn't save your account",
-                        save_failure(&err),
-                    ));
+                    self.show_unsaved_login(&name, &seed, &save_failure(&err));
                 }
             }
         }
@@ -1280,10 +1339,13 @@ impl State {
             return;
         }
         if !self.accounts.iter().any(|account| account.has_sso()) {
-            self.show_error_modal(FlowError::new(
-                "No usable account",
-                "QR sign-in needs an account added with Riot login.",
-            ));
+            self.show_error_modal(
+                FlowError::new(
+                    "No linked account",
+                    "QR sign-in needs an account added with Riot login.",
+                )
+                .with_action(FlowAction::AddWithLogin),
+            );
             return;
         }
         if !mobile::background_allowed() {
@@ -1324,35 +1386,66 @@ impl State {
                     .map(|(index, _)| index)
                     .collect();
                 if usable.is_empty() {
-                    self.show_error_modal(FlowError::new(
-                        "No usable account",
-                        "QR sign-in needs an account added with Riot login.",
-                    ));
+                    self.show_error_modal(
+                        FlowError::new(
+                            "No linked account",
+                            "QR sign-in needs an account added with Riot login.",
+                        )
+                        .with_action(FlowAction::AddWithLogin),
+                    );
                 } else {
+                    let only = (usable.len() == 1).then(|| usable[0]);
                     self.modal = Some(Modal::QrPick {
                         usable,
                         suuid,
                         cluster,
                     });
+                    if let Some(index) = only {
+                        self.pick_qr_account(index);
+                    }
                 }
             }
-            QrScanOutcome::NotRiot { decoded: Some(_) } => {
-                self.show_error_modal(FlowError::new(
-                    "Not a Riot QR",
-                    "That QR code isn't a Riot sign-in code.",
-                ));
-            }
-            QrScanOutcome::NotRiot { decoded: None } => {
-                self.show_error_modal(FlowError::new(
+            QrScanOutcome::NotRiot { decoded: Some(_) } => self.show_error_modal(
+                FlowError::new(
+                    "That isn't a Riot code",
+                    "The QR code on screen doesn't sign in to Riot. Show the one from the Riot client, then scan again.",
+                )
+                .with_action(FlowAction::ScanAgain),
+            ),
+            QrScanOutcome::NotRiot { decoded: None } => self.show_error_modal(
+                FlowError::new(
                     "No QR code found",
-                    "No QR code was found on screen. Show the Riot client's sign-in QR code, then scan again.",
-                ));
-            }
-            QrScanOutcome::CaptureError(message) => {
-                self.show_error_modal(FlowError::new("Could not scan the screen", message));
-            }
+                    "Show the sign-in QR code from the Riot client on this screen, then scan again.",
+                )
+                .with_action(FlowAction::ScanAgain),
+            ),
+            QrScanOutcome::CaptureError(details) => self.show_error_modal(
+                FlowError::with_details(
+                    "Couldn't scan the screen",
+                    "Riot 2FA wasn't able to capture this screen.",
+                    details,
+                )
+                .with_action(FlowAction::ScanAgain),
+            ),
         }
         true
+    }
+
+    pub fn run_error_action(&mut self, tx: &mut Tx) {
+        let Some(Modal::Error {
+            action: Some(action),
+            ..
+        }) = self.modal
+        else {
+            return;
+        };
+        self.clear_modal_fields();
+        match action {
+            FlowAction::RetryLogin | FlowAction::AddWithLogin => self.start_login(),
+            FlowAction::ScanAgain => self.start_qr_scan(),
+            FlowAction::OpenRiotAccount => open_riot_account(self, tx),
+        }
+        self.show_next_push_if_idle();
     }
 
     pub fn pick_qr_account(&mut self, index: usize) {
@@ -1449,11 +1542,11 @@ impl State {
         let location_id = self.next_location_id();
         let geo = data.geo;
         let location = if geo.is_some() {
-            "Location: locating…".to_string()
+            "Looking up…".to_string()
         } else {
-            "Location: unknown".to_string()
+            "Unknown".to_string()
         };
-        let time = data.time.map(|time| format!("Time: {time}"));
+        let time = data.time;
         self.qr_busy = false;
         self.modal = Some(Modal::QrConfirm {
             account_index: data.account_index,
@@ -1465,7 +1558,6 @@ impl State {
             geo: geo.clone(),
             location_id,
             time,
-            status: None,
             busy: false,
         });
         if let Some((lat, lon)) = geo {
@@ -1494,9 +1586,8 @@ impl State {
             );
             return;
         }
-        if let Some(Modal::QrConfirm { busy, status, .. }) = &mut self.modal {
+        if let Some(Modal::QrConfirm { busy, .. }) = &mut self.modal {
             *busy = true;
-            *status = Some("Approving…".to_string());
         }
         self.qr_approve_job.request((), move |_| {
             mobile::approve_qr(name.clone(), token.clone(), suuid.clone(), cluster.clone())
@@ -1511,11 +1602,8 @@ impl State {
         self.clear_modal_fields();
         match outcome.result {
             Ok(()) => {
-                self.show_toast(ToastKind::Success, "Signed in ✓");
-                self.show_info_modal(
-                    "Signed in",
-                    format!("Approved the QR sign-in for {}.", outcome.name),
-                );
+                self.show_toast(ToastKind::Success, format!("Signed in as {}", outcome.name));
+                self.show_next_push_if_idle();
             }
             Err(error) => self.show_error_modal(error),
         }
@@ -1528,7 +1616,7 @@ impl State {
             suuid,
             cluster,
             puuid,
-            busy: false,
+            phase: PromptPhase::Waiting | PromptPhase::Failed(_),
             ..
         }) = self.modal.clone()
         else {
@@ -1546,13 +1634,8 @@ impl State {
             return;
         }
         let seed = account.seed.clone();
-        if let Some(Modal::MfaPrompt { busy, status, .. }) = &mut self.modal {
-            *busy = true;
-            *status = Some(if approve {
-                "Allowing…".to_string()
-            } else {
-                "Refusing…".to_string()
-            });
+        if let Some(Modal::MfaPrompt { phase, .. }) = &mut self.modal {
+            *phase = PromptPhase::Answering { approve };
         }
         self.mfa_job.request((), move |_| {
             mobile::respond_to_mfa(
@@ -1569,19 +1652,24 @@ impl State {
         let Some(outcome) = self.mfa_job.take() else {
             return false;
         };
-        if outcome.ok {
-            if matches!(self.modal, Some(Modal::MfaPrompt { .. })) {
+        let Some(Modal::MfaPrompt { phase, .. }) = &mut self.modal else {
+            return true;
+        };
+        match outcome {
+            MfaResponseOutcome::Answered { approved } => {
                 self.clear_modal_fields();
                 self.show_next_push_if_idle();
-                self.show_toast(ToastKind::Success, format!("Login {}", outcome.detail));
+                self.show_toast(
+                    ToastKind::Success,
+                    if approved {
+                        "Sign-in allowed"
+                    } else {
+                        "Sign-in refused"
+                    },
+                );
             }
-        } else if let Some(Modal::MfaPrompt { busy, status, .. }) = &mut self.modal {
-            *busy = false;
-            *status = Some(if outcome.detail == "expired" {
-                "This attempt expired or was already handled.".to_string()
-            } else {
-                format!("Could not respond — {}. Try again.", outcome.detail)
-            });
+            MfaResponseOutcome::Expired => *phase = PromptPhase::Expired,
+            MfaResponseOutcome::Failed(reason) => *phase = PromptPhase::Failed(reason),
         }
         true
     }
@@ -1634,6 +1722,9 @@ impl State {
             return;
         }
         while let Some(push) = self.pending_pushes.pop_front() {
+            if mobile::push_is_stale(&push, mobile::now_secs()) {
+                continue;
+            }
             let Some(puuid) = push
                 .get("puuid")
                 .and_then(Value::as_str)
@@ -1657,12 +1748,12 @@ impl State {
                 .unwrap_or("")
                 .to_string();
             let geo = mobile::push_geo(&push);
-            let time = format!("Time: {}", mobile::push_time(&push));
+            let time = mobile::push_time(&push);
             let location_id = self.next_location_id();
             let location = if geo.is_some() {
-                "Location: locating…".to_string()
+                "Looking up…".to_string()
             } else {
-                "Location: unknown".to_string()
+                "Unknown".to_string()
             };
             self.modal = Some(Modal::MfaPrompt {
                 account_index,
@@ -1674,8 +1765,7 @@ impl State {
                 geo: geo.clone(),
                 location_id,
                 time,
-                status: None,
-                busy: false,
+                phase: PromptPhase::Waiting,
             });
             crate::tray::show_main_window();
             if let Some((lat, lon)) = geo {
@@ -1723,7 +1813,7 @@ impl State {
                 next,
                 PendingSave::PushSession {
                     name: outcome.name,
-                    note: outcome.note,
+                    approvals: outcome.approvals,
                 },
             ) {
                 self.show_error_modal(FlowError::new(
@@ -1733,7 +1823,7 @@ impl State {
             }
             return;
         }
-        self.finish_push_registration(&outcome.name, &outcome.note);
+        self.finish_push_registration(&outcome.name, outcome.approvals);
     }
 
     fn resolve_push_job(&mut self) -> bool {
@@ -1868,11 +1958,13 @@ pub fn setup(state: &mut State, waker: Waker) {
 }
 
 pub fn poll(state: &mut State, _clock: f64, tx: &mut Tx) -> bool {
+    let period = state.clock.unix / totp::PERIOD;
     let storage_changed = state.resolve_storage();
     let fcm_changed = state.resolve_fcm_events();
     let transient_expired = state.refresh_clock_and_expire();
     let copy_changed = state.resolve_pending_secret_copy();
     let update_changed = state.update.poll();
+    let stage_changed = state.resolve_login_stage();
     let login_changed = state.resolve_login_job();
     let qr_scan_changed = state.resolve_qr_scan_job();
     let qr_info_changed = state.resolve_qr_info_job();
@@ -1886,6 +1978,7 @@ pub fn poll(state: &mut State, _clock: f64, tx: &mut Tx) -> bool {
         || transient_expired
         || copy_changed
         || update_changed
+        || stage_changed
         || login_changed
         || qr_scan_changed
         || qr_info_changed
@@ -1894,6 +1987,9 @@ pub fn poll(state: &mut State, _clock: f64, tx: &mut Tx) -> bool {
         || push_changed
         || deferred_changed
         || geocode_changed;
+    if changed || state.clock.unix / totp::PERIOD != period {
+        tx.animated();
+    }
     #[cfg(test)]
     if state.clock_frozen {
         return changed;
@@ -2011,14 +2107,14 @@ mod tests {
                 who,
                 location,
                 geo,
-                busy,
+                phase,
                 ..
             }) => {
                 assert_eq!(suuid, "first");
                 assert_eq!(who, "Player#EUW");
-                assert_eq!(location, "Location: locating…");
+                assert_eq!(location, "Looking up…");
                 assert_eq!(geo, &Some(("19.076".to_string(), "72.8777".to_string())));
-                assert!(!busy);
+                assert_eq!(phase, &PromptPhase::Waiting);
             }
             other => panic!("expected mfa prompt, got {other:?}"),
         }
@@ -2033,54 +2129,118 @@ mod tests {
 
         state.close_modal();
         match &state.modal {
-            Some(Modal::MfaPrompt { suuid, busy, .. }) => {
+            Some(Modal::MfaPrompt { suuid, phase, .. }) => {
                 assert_eq!(suuid, "second");
-                assert!(!busy);
+                assert_eq!(phase, &PromptPhase::Waiting);
             }
             other => panic!("expected queued mfa prompt, got {other:?}"),
         }
+        assert!(state.ingest_push(push("third", now)));
+        state.pending_pushes[0].insert("attempted_at".to_string(), Value::from(now - 200_000));
         state.close_modal();
         assert!(state.modal.is_none());
     }
 
-    #[test]
-    fn login_success_saves_account_and_shows_reference_notes() {
-        let mut state = State::with_accounts(Vec::new());
-        state.login_busy = true;
-        state.modal = Some(Modal::LoginBusy);
-        let outcome = LoginOutcome::Success {
+    fn login_success() -> LoginOutcome {
+        LoginOutcome::Success {
             account: account_with_session("Player#EUW"),
             name: "Player#EUW".to_string(),
-            warn: Some("MFA enabled but verification failed".to_string()),
-            push_note: "\n\nPush approval is enabled for this account.".to_string(),
-        };
-        state.login_job.request((), move |_| outcome);
-        spin_until(|| state.resolve_login_job());
-
-        assert!(!state.login_busy);
-        assert_eq!(state.accounts.len(), 1);
-        assert_eq!(state.accounts[0].puuid.as_deref(), Some("puuid-1"));
-        match &state.modal {
-            Some(Modal::Info { title, message }) => {
-                assert_eq!(title, "Success");
-                assert!(message.contains("MFA enabled but verification failed"));
-                assert!(message.contains("2FA added for Player#EUW"));
-                assert!(message.contains("Push approval is enabled"));
-                assert!(message.contains("short sign-in"));
-            }
-            other => panic!("expected success info dialog, got {other:?}"),
+            warn: None,
+            approvals: Ok(()),
         }
     }
 
     #[test]
-    fn cancelling_login_sets_the_cancel_flag_and_closes_the_dialog() {
+    fn login_cannot_be_dismissed_once_riot_is_turning_on_2fa() {
         let mut state = State::with_accounts(Vec::new());
-        state.login_busy = true;
-        state.modal = Some(Modal::LoginBusy);
+        let progress = LoginProgress::new(Arc::default());
+        state.show_login(progress.clone());
+        assert!(progress.advance(LoginStage::Linking));
+
+        state.close_modal();
+        assert!(matches!(state.modal, Some(Modal::Login { .. })));
+
+        state.login_job.request((), |_| login_success());
+        spin_until(|| state.resolve_login_job());
+        assert!(!state.login_busy);
+        assert_eq!(state.accounts.len(), 1);
+        assert_eq!(state.accounts[0].puuid.as_deref(), Some("puuid-1"));
+        assert_eq!(
+            state.modal,
+            Some(Modal::Linked {
+                name: "Player#EUW".to_string(),
+                approvals: Ok(()),
+                short_session: true,
+                warn: None,
+            })
+        );
+    }
+
+    #[test]
+    fn cancelling_login_stops_it_before_2fa_is_turned_on() {
+        let mut state = State::with_accounts(Vec::new());
+        let progress = LoginProgress::new(Arc::default());
+        state.show_login(progress.clone());
         state.close_modal();
         assert!(!state.login_busy);
-        assert!(state.login_cancel.load(Ordering::Relaxed));
         assert!(state.modal.is_none());
+
+        state.show_login(LoginProgress::new(Arc::default()));
+        assert!(!progress.advance(LoginStage::Linking));
+    }
+
+    #[test]
+    fn a_login_that_cannot_be_saved_shows_its_secret() {
+        let mut state = State::with_accounts(Vec::new());
+        state.show_login(LoginProgress::new(Arc::default()));
+        state.fail_save(
+            &PendingSave::Login {
+                name: "Player#EUW".to_string(),
+                seed: "JBSWY3DPEHPK3PXP".to_string(),
+                warn: None,
+                approvals: Ok(()),
+                short_session: false,
+            },
+            "disk full",
+        );
+        assert!(!state.login_busy);
+        match &state.modal {
+            Some(Modal::Error {
+                details,
+                show_details,
+                ..
+            }) => {
+                assert!(show_details);
+                assert!(details.as_deref().unwrap().contains("JBSWY3DPEHPK3PXP"));
+            }
+            other => panic!("expected the secret to be shown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn qr_scan_only_asks_which_account_when_there_is_a_choice() {
+        let decoded = || QrScanOutcome::Decoded {
+            suuid: "suuid".to_string(),
+            cluster: "usw2".to_string(),
+        };
+        let mut state = State::with_accounts(vec![
+            account_with_session("Linked"),
+            Account::new("Codes only", "JBSWY3DPEHPK3PXQ"),
+        ]);
+        state.qr_scan_job.request((), move |_| decoded());
+        spin_until(|| state.resolve_qr_scan_job());
+        assert!(!matches!(state.modal, Some(Modal::QrPick { .. })));
+
+        let mut state = State::with_accounts(vec![
+            account_with_session("First"),
+            account_with_session("Second"),
+        ]);
+        state.qr_scan_job.request((), move |_| decoded());
+        spin_until(|| state.resolve_qr_scan_job());
+        assert!(matches!(
+            &state.modal,
+            Some(Modal::QrPick { usable, .. }) if usable == &[0, 1]
+        ));
     }
 
     #[test]
@@ -2128,17 +2288,15 @@ mod tests {
                 location,
                 time,
                 busy,
-                status,
                 ..
             }) => {
                 assert_eq!(name, "Player#EUW");
                 assert_eq!(suuid, "suuid-1");
                 assert_eq!(cluster, "usw2");
                 assert_eq!(token, "new-token");
-                assert_eq!(location, "Location: unknown");
-                assert_eq!(time.as_deref(), Some("Time: 12:00:00"));
+                assert_eq!(location, "Unknown");
+                assert_eq!(time.as_deref(), Some("12:00:00"));
                 assert!(!busy);
-                assert!(status.is_none());
             }
             other => panic!("expected qr confirm dialog, got {other:?}"),
         }
@@ -2183,47 +2341,46 @@ mod tests {
     fn mfa_response_handles_expiry_approval_and_queue() {
         let mut state = State::with_accounts(vec![account_with_session("Account")]);
         let now = mobile::now_wall_ms() as i64;
-        assert!(state.ingest_push(push("first", now)));
-        if let Some(Modal::MfaPrompt { busy, .. }) = &mut state.modal {
-            *busy = true;
-        }
-        state.mfa_job.request((), |_| MfaResponseOutcome {
-            ok: false,
-            detail: "expired".to_string(),
-        });
-        spin_until(|| state.resolve_mfa_job());
-        match &state.modal {
-            Some(Modal::MfaPrompt { busy, status, .. }) => {
-                assert!(!busy);
-                assert_eq!(
-                    status.as_deref(),
-                    Some("This attempt expired or was already handled.")
-                );
+        let answer = |state: &mut State, outcome: fn() -> MfaResponseOutcome| {
+            if let Some(Modal::MfaPrompt { phase, .. }) = &mut state.modal {
+                *phase = PromptPhase::Answering { approve: true };
             }
-            other => panic!("expected mfa prompt, got {other:?}"),
-        }
-
+            state.mfa_job.request((), move |_| outcome());
+            spin_until(|| state.resolve_mfa_job());
+        };
+        assert!(state.ingest_push(push("first", now)));
         assert!(state.ingest_push(push("second", now)));
-        if let Some(Modal::MfaPrompt { busy, .. }) = &mut state.modal {
-            *busy = true;
-        }
-        state.mfa_job.request((), |_| MfaResponseOutcome {
-            ok: true,
-            detail: "approved".to_string(),
+
+        answer(&mut state, || {
+            MfaResponseOutcome::Failed("Riot couldn't be reached".to_string())
         });
-        spin_until(|| state.resolve_mfa_job());
         assert!(matches!(
             &state.modal,
-            Some(Modal::MfaPrompt { suuid, busy, .. }) if suuid == "second" && !busy
+            Some(Modal::MfaPrompt { suuid, phase: PromptPhase::Failed(_), .. }) if suuid == "first"
         ));
+
+        answer(&mut state, || MfaResponseOutcome::Expired);
+        assert!(matches!(
+            &state.modal,
+            Some(Modal::MfaPrompt {
+                phase: PromptPhase::Expired,
+                ..
+            })
+        ));
+
+        state.close_modal();
+        answer(&mut state, || MfaResponseOutcome::Answered {
+            approved: true,
+        });
+        assert!(state.modal.is_none());
         assert_eq!(
             state.toast.as_ref().map(|toast| toast.text.as_str()),
-            Some("Login approved")
+            Some("Sign-in allowed")
         );
     }
 
     #[test]
-    fn qr_approve_outcome_shows_info_or_error() {
+    fn qr_approve_outcome_confirms_or_shows_error() {
         let mut state = State::with_accounts(vec![account_with_session("Account")]);
         state.modal = Some(Modal::QrConfirm {
             account_index: 0,
@@ -2231,11 +2388,10 @@ mod tests {
             suuid: "suuid".to_string(),
             cluster: "cluster".to_string(),
             token: "token".to_string(),
-            location: "Location: unknown".to_string(),
+            location: "Unknown".to_string(),
             geo: None,
             location_id: 1,
             time: None,
-            status: Some("Approving…".to_string()),
             busy: true,
         });
         state.qr_approve_job.request((), |_| QrApproveOutcome {
@@ -2243,16 +2399,10 @@ mod tests {
             result: Ok(()),
         });
         spin_until(|| state.resolve_qr_approve_job());
-        match &state.modal {
-            Some(Modal::Info { title, message }) => {
-                assert_eq!(title, "Signed in");
-                assert_eq!(message, "Approved the QR sign-in for Account.");
-            }
-            other => panic!("expected info dialog, got {other:?}"),
-        }
+        assert!(state.modal.is_none());
         assert_eq!(
             state.toast.as_ref().map(|toast| toast.text.as_str()),
-            Some("Signed in ✓")
+            Some("Signed in as Account")
         );
 
         state.modal = Some(Modal::QrConfirm {
@@ -2261,11 +2411,10 @@ mod tests {
             suuid: "suuid".to_string(),
             cluster: "cluster".to_string(),
             token: "token".to_string(),
-            location: "Location: unknown".to_string(),
+            location: "Unknown".to_string(),
             geo: None,
             location_id: 2,
             time: None,
-            status: Some("Approving…".to_string()),
             busy: true,
         });
         state.qr_approve_job.request((), |_| QrApproveOutcome {
@@ -2295,7 +2444,7 @@ mod tests {
             index: 0,
             name: "Imported".to_string(),
             session_update: Some(update),
-            note: "\n\nPush approval is enabled for this account.".to_string(),
+            approvals: Ok(()),
         });
         spin_until(|| state.resolve_push_job());
 
@@ -2304,13 +2453,10 @@ mod tests {
             state.accounts[0].access_token.as_deref(),
             Some("minted-token")
         );
-        match &state.modal {
-            Some(Modal::Info { title, message }) => {
-                assert_eq!(title, "Imported");
-                assert!(message.contains("Added Imported"));
-                assert!(message.contains("Push approval is enabled"));
-            }
-            other => panic!("expected imported info dialog, got {other:?}"),
-        }
+        assert!(state.modal.is_none());
+        assert_eq!(
+            state.toast.as_ref().map(|toast| toast.text.as_str()),
+            Some("Sign-in approvals are on for Imported")
+        );
     }
 }

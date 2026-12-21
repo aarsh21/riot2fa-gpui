@@ -4,17 +4,37 @@ use chrono::{Local, TimeZone};
 use serde_json::Value;
 
 use crate::fcm::{Push, TokenHandle};
-use crate::login;
+use crate::login::{self, LoginError, LoginProgress, LoginStage};
 use crate::riot_api::{self, Cookies, RiotError};
 use crate::vault::Account;
 
 const PUSH_TTL_SECONDS: f64 = 180.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowAction {
+    RetryLogin,
+    AddWithLogin,
+    ScanAgain,
+    OpenRiotAccount,
+}
+
+impl FlowAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            FlowAction::RetryLogin => "Try again",
+            FlowAction::AddWithLogin => "Add with Riot login",
+            FlowAction::ScanAgain => "Scan again",
+            FlowAction::OpenRiotAccount => "Open Riot Account",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowError {
     pub title: String,
     pub message: String,
     pub details: Option<String>,
+    pub action: Option<FlowAction>,
 }
 
 impl FlowError {
@@ -23,6 +43,7 @@ impl FlowError {
             title: title.into(),
             message: message.into(),
             details: None,
+            action: None,
         }
     }
 
@@ -35,7 +56,13 @@ impl FlowError {
             title: title.into(),
             message: message.into(),
             details: Some(details.into()),
+            action: None,
         }
+    }
+
+    pub fn with_action(mut self, action: FlowAction) -> Self {
+        self.action = Some(action);
+        self
     }
 }
 
@@ -52,6 +79,8 @@ impl SessionUpdate {
     }
 }
 
+pub type Approvals = Result<(), String>;
+
 pub enum LoginOutcome {
     Cancelled,
     Error(FlowError),
@@ -59,7 +88,7 @@ pub enum LoginOutcome {
         account: Account,
         name: String,
         warn: Option<String>,
-        push_note: String,
+        approvals: Approvals,
     },
 }
 
@@ -67,7 +96,7 @@ pub struct PushRegisterOutcome {
     pub index: usize,
     pub name: String,
     pub session_update: Option<SessionUpdate>,
-    pub note: String,
+    pub approvals: Approvals,
 }
 
 pub enum QrScanOutcome {
@@ -97,9 +126,10 @@ pub struct QrApproveOutcome {
     pub result: Result<(), FlowError>,
 }
 
-pub struct MfaResponseOutcome {
-    pub ok: bool,
-    pub detail: String,
+pub enum MfaResponseOutcome {
+    Answered { approved: bool },
+    Expired,
+    Failed(String),
 }
 
 pub struct GeocodeOutcome {
@@ -126,47 +156,72 @@ fn riot_flow_error(title: &str, err: &RiotError) -> FlowError {
     FlowError::with_details(title, err.to_string(), err.describe())
 }
 
-fn register_push(access_token: Option<&str>, puuid: Option<&str>, token: &TokenHandle) -> String {
+fn register_push(
+    access_token: Option<&str>,
+    puuid: Option<&str>,
+    token: &TokenHandle,
+) -> Approvals {
     if !puuid.is_some_and(|value| !value.is_empty()) {
-        return "\n\n(Push approval unavailable: could not read account id.)".to_string();
+        return Err("Riot didn't return this account's ID.".to_string());
     }
     let Some(access) = access_token.filter(|value| !value.is_empty()) else {
-        return "\n\n(Push approval unavailable: missing access token.)".to_string();
+        return Err("Riot didn't return an access token for this account.".to_string());
     };
-    let Some(fcm_token) = token.wait_for_token(Duration::from_secs(30)) else {
-        return "\n\n(Push approval unavailable: listener not ready.)".to_string();
+    let Some(fcm_token) = token
+        .wait_for_token(Duration::from_secs(30))
+        .filter(|value| !value.is_empty())
+    else {
+        return Err("This app isn't connected to Riot's push service.".to_string());
     };
-    if fcm_token.is_empty() {
-        return "\n\n(Push approval unavailable: listener not ready.)".to_string();
-    }
-    match riot_api::register_mfa_push_device(access, &fcm_token) {
-        Ok(()) => "\n\nPush approval is enabled for this account.".to_string(),
-        Err(err) => format!("\n\n(Push approval registration failed: {err})"),
-    }
+    riot_api::register_mfa_push_device(access, &fcm_token)
+        .map_err(|err| format!("Riot didn't register this device: {err}"))
 }
 
-pub fn run_login(
-    cancelled: impl Fn() -> bool + Send + 'static,
-    fcm_token: TokenHandle,
-) -> LoginOutcome {
-    let session = match login::login(cancelled) {
+fn login_flow_error(err: LoginError) -> FlowError {
+    match err {
+        LoginError::NoBrowser => FlowError::new(
+            "No supported browser",
+            "Riot login opens in Chrome, Edge, or Chromium. Install one of them, then try again.",
+        ),
+        LoginError::TimedOut => FlowError::new(
+            "Sign-in timed out",
+            "The sign-in window was open for 10 minutes without a finished sign-in. Nothing changed on your Riot account.",
+        ),
+        LoginError::Browser(details) => FlowError::with_details(
+            "Couldn't open the sign-in window",
+            "The browser didn't start. Nothing changed on your Riot account.",
+            details,
+        ),
+    }
+    .with_action(FlowAction::RetryLogin)
+}
+
+pub fn run_login(progress: &LoginProgress, fcm_token: TokenHandle) -> LoginOutcome {
+    let session = match login::login(progress) {
         Ok(Some(session)) => session,
         Ok(None) => return LoginOutcome::Cancelled,
-        Err(err) => return LoginOutcome::Error(FlowError::new("Login failed", err)),
+        Err(err) => return LoginOutcome::Error(login_flow_error(err)),
+    };
+    if !progress.advance(LoginStage::Linking) {
+        return LoginOutcome::Cancelled;
+    }
+    let incomplete = |details: &str| {
+        LoginOutcome::Error(
+            FlowError::with_details(
+                "Couldn't finish signing in",
+                "Riot signed you in, but this app couldn't read the session. Nothing changed on your Riot account.",
+                details,
+            )
+            .with_action(FlowAction::RetryLogin),
+        )
     };
     if session.cookies.is_empty() {
-        return LoginOutcome::Error(FlowError::new(
-            "Error",
-            "Login OK but the session could not be captured.",
-        ));
+        return incomplete("The session cookies were empty.");
     }
     let csrf =
         riot_api::fetch_new_csrf_token(&session.cookies).unwrap_or_else(|_| session.csrf.clone());
     if csrf.is_empty() {
-        return LoginOutcome::Error(FlowError::new(
-            "Error",
-            "Login OK but the CSRF token could not be read.",
-        ));
+        return incomplete("The CSRF token was empty.");
     }
 
     let (name, puuid) = match riot_api::fetch_account_user(&session.cookies, &csrf) {
@@ -179,16 +234,23 @@ pub fn run_login(
 
     if let Ok(factors) = riot_api::fetch_mfa_factors(&session.cookies, &csrf) {
         if !riot_api::is_email_mfa_enabled(&factors) {
-            return LoginOutcome::Error(FlowError::new(
-                "Email 2FA required",
-                "You must enable email-based Multi-Factor Authentication on your Riot account before you can add it here.\n\nTurn it on at account.riotgames.com (Security → Multi-factor authentication), then try again.",
-            ));
+            return LoginOutcome::Error(
+                FlowError::new(
+                    "Turn on email codes first",
+                    "Riot needs email codes before it allows an authenticator. On your Riot Account page, turn them on under Multi-factor authentication, then add the account again.",
+                )
+                .with_action(FlowAction::OpenRiotAccount),
+            );
         }
     }
 
     let seed = match riot_api::enable_mfa(&session.cookies, &csrf) {
         Ok(seed) => seed,
-        Err(err) => return LoginOutcome::Error(riot_flow_error("Enable MFA failed", &err)),
+        Err(err) => {
+            return LoginOutcome::Error(
+                riot_flow_error("Couldn't turn on 2FA", &err).with_action(FlowAction::RetryLogin),
+            )
+        }
     };
 
     let mut account = Account::new(name.clone(), seed.clone());
@@ -207,36 +269,16 @@ pub fn run_login(
     let warn = access_token.as_deref().and_then(|token| {
         riot_api::verify_mfa(token, &seed)
             .err()
-            .map(|err| format!("MFA enabled but verification failed:\n{err}\n\nSeed saved anyway."))
+            .map(|err| format!("Riot didn't accept a test code: {err}. The account is saved."))
     });
 
-    let push_note = register_push(access_token.as_deref(), puuid.as_deref(), &fcm_token);
+    let approvals = register_push(access_token.as_deref(), puuid.as_deref(), &fcm_token);
     LoginOutcome::Success {
         account,
         name,
         warn,
-        push_note,
+        approvals,
     }
-}
-
-pub fn login_success_message(
-    name: &str,
-    warn: Option<&str>,
-    push_note: &str,
-    session_scoped: bool,
-) -> String {
-    let mut message = String::new();
-    if let Some(warn) = warn {
-        message.push_str(warn);
-        message.push_str("\n\n");
-    }
-    message.push_str(&format!("2FA added for {name}{push_note}"));
-    if session_scoped {
-        message.push_str(
-            "\n\nNote: Riot gave a short sign-in (\"Stay signed in\" was off). Codes keep working, but QR sign-in will stop in a few days. Remove and re-add with \"Stay signed in\" ticked to fix it.",
-        );
-    }
-    message
 }
 
 pub fn session_is_scoped(account: &Account) -> bool {
@@ -254,7 +296,7 @@ pub fn register_push_for_account(
             index,
             name,
             session_update: None,
-            note: "\n\n(Push approval unavailable: could not read account id.)".to_string(),
+            approvals: Err("Riot didn't return this account's ID.".to_string()),
         };
     };
     let mut sso = account.sso.clone().unwrap_or_default();
@@ -283,15 +325,15 @@ pub fn register_push_for_account(
             index,
             name,
             session_update,
-            note: "\n\n(Push approval unavailable: missing access token.)".to_string(),
+            approvals: Err("Riot didn't return an access token for this account.".to_string()),
         };
     };
-    let note = register_push(Some(&access), Some(puuid), &fcm_token);
+    let approvals = register_push(Some(&access), Some(puuid), &fcm_token);
     PushRegisterOutcome {
         index,
         name,
         session_update,
-        note,
+        approvals,
     }
 }
 
@@ -361,7 +403,8 @@ pub fn fetch_qr_info(
                 time,
             })
         }
-        Err(err) => Err(riot_flow_error("Could not load the sign-in request", &err)),
+        Err(err) => Err(riot_flow_error("Couldn't load the sign-in request", &err)
+            .with_action(FlowAction::ScanAgain)),
     };
     QrInfoOutcome {
         account_index,
@@ -380,12 +423,13 @@ pub fn approve_qr(name: String, token: String, suuid: String, cluster: String) -
             } else {
                 Err(FlowError::with_details(
                     "Sign-in not confirmed",
-                    "Riot did not confirm the sign-in.",
+                    "Riot didn't confirm the sign-in. QR codes expire quickly, so show a new one and scan again.",
                     format!("Riot returned:\n{result}"),
-                ))
+                )
+                .with_action(FlowAction::ScanAgain))
             }
         }
-        Err(err) => Err(riot_flow_error("Sign-in failed", &err)),
+        Err(err) => Err(riot_flow_error("Sign-in failed", &err).with_action(FlowAction::ScanAgain)),
     };
     QrApproveOutcome { name, result }
 }
@@ -398,25 +442,19 @@ pub fn respond_to_mfa(
     approve: bool,
 ) -> MfaResponseOutcome {
     match riot_api::respond_to_mfa(&suuid, &cluster, &puuid, &seed, approve) {
-        Ok(()) => MfaResponseOutcome {
-            ok: true,
-            detail: if approve { "approved" } else { "denied" }.to_string(),
+        Ok(()) => MfaResponseOutcome::Answered { approved: approve },
+        Err(err) => match err.status {
+            Some(status) if riot_api::is_expired_status(status) => MfaResponseOutcome::Expired,
+            Some(status) => MfaResponseOutcome::Failed(format!("Riot returned error {status}")),
+            None => MfaResponseOutcome::Failed("Riot couldn't be reached".to_string()),
         },
-        Err(err) => {
-            let detail = match err.status {
-                Some(status) if riot_api::is_expired_status(status) => "expired".to_string(),
-                Some(status) => format!("error ({status})"),
-                None => "error".to_string(),
-            };
-            MfaResponseOutcome { ok: false, detail }
-        }
     }
 }
 
 pub fn reverse_geocode_location(lat: &str, lon: &str) -> String {
     match crate::geocode::reverse_geocode(lat, lon) {
-        Some(place) => format!("Location: {place}"),
-        None => format!("Location: {lat}, {lon}"),
+        Some(place) => place,
+        None => format!("{lat}, {lon}"),
     }
 }
 
@@ -687,14 +725,14 @@ mod tests {
             &account("Manual"),
             TokenHandle::unavailable(),
         );
-        assert!(outcome.note.contains("could not read account id"));
+        assert!(outcome.approvals.unwrap_err().contains("account's ID"));
         assert!(outcome.session_update.is_none());
 
         let mut with_id = account("Manual");
         with_id.puuid = Some("puuid".into());
         let outcome =
             register_push_for_account(0, "Manual".into(), &with_id, TokenHandle::unavailable());
-        assert!(outcome.note.contains("missing access token"));
+        assert!(outcome.approvals.unwrap_err().contains("access token"));
         assert!(outcome.session_update.is_none());
     }
 
@@ -713,19 +751,6 @@ mod tests {
         assert_eq!(err.title, "Session expired");
         assert!(err.message.contains("Codes Only"));
         assert!(err.message.contains("Riot login"));
-    }
-
-    #[test]
-    fn login_success_message_orders_warnings_and_notes() {
-        let message = login_success_message(
-            "Player",
-            Some("warning text"),
-            "\n\nPush approval is enabled for this account.",
-            true,
-        );
-        assert!(message.starts_with("warning text\n\n2FA added for Player"));
-        assert!(message.contains("Push approval is enabled"));
-        assert!(message.contains("short sign-in"));
     }
 
     #[test]

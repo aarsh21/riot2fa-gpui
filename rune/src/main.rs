@@ -15,8 +15,8 @@ mod vault;
 use rune::{App, AppSpec, ColorScheme};
 
 const APP_ID: &str = "com.riot2fa.rune";
-const WINDOW_SIZE: (f32, f32) = (600.0, 660.0);
-const MIN_SIZE: (f32, f32) = (520.0, 480.0);
+const WINDOW_SIZE: (f32, f32) = (520.0, 640.0);
+const MIN_SIZE: (f32, f32) = (440.0, 480.0);
 
 fn headless_init_state() -> ui::State {
     ui::State::with_accounts(Vec::new())

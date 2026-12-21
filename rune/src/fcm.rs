@@ -128,7 +128,7 @@ pub fn start(waker: Arc<Mutex<Option<Waker>>>) -> FcmHandle {
                 Err(err) => {
                     token_bg.set(TokenState::Unavailable);
                     events.send(FcmEvent::Status(FcmStatus::Unavailable(format!(
-                        "Could not start the push runtime: {err}"
+                        "The push connection couldn't start: {err}"
                     ))));
                     return;
                 }
@@ -261,7 +261,7 @@ async fn run(token: TokenHandle, events: Events) {
     if FIREBASE_API_KEY.is_empty() {
         token.set(TokenState::Unavailable);
         events.send(FcmEvent::Status(FcmStatus::Unavailable(
-            "This build has no Firebase API key, so push approval is unavailable.".into(),
+            "This copy has no push key. Codes and QR sign-in still work.".into(),
         )));
         return;
     }
@@ -279,7 +279,7 @@ async fn run(token: TokenHandle, events: Events) {
             Err(err) => {
                 token.set(TokenState::Unavailable);
                 if !events.send(FcmEvent::Status(FcmStatus::Unavailable(format!(
-                    "Could not register this device for push approval: {err}"
+                    "Riot's push service didn't accept this device: {err}"
                 )))) {
                     return;
                 }

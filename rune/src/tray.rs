@@ -91,9 +91,11 @@ fn on_event(handle: &AppHandle<ui::State>, event: TrayEvent) {
     }
 }
 
-fn on_close_request(_state: &mut ui::State, tx: &mut Tx) -> CloseResponse {
+fn on_close_request(state: &mut ui::State, tx: &mut Tx) -> CloseResponse {
     if HOST_SHOWN.load(Ordering::Acquire) {
         CloseResponse::Close
+    } else if state.is_linking() {
+        CloseResponse::Defer
     } else {
         tx.quit();
         CloseResponse::Defer

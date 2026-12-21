@@ -1,4 +1,5 @@
 [
   { "t": 0.15, "type": "tap", "key": "tab-android" },
-  { "t": 0.55, "type": "scroll", "key": "android-scroll", "dy": -1600, "dur": 0.45 }
+  { "t": 0.4, "type": "tap", "key": "android-phone-header" },
+  { "t": 0.8, "type": "scroll", "key": "android-scroll", "dy": -1600, "dur": 0.45 }
 ]

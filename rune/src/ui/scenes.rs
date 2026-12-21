@@ -3,9 +3,11 @@ use std::collections::BTreeMap;
 use rune::TextEdit;
 
 use crate::fcm::FcmStatus;
+use crate::login::{LoginProgress, LoginStage};
+use crate::mobile::FlowAction;
 use crate::vault::{self, Account};
 
-use super::state::{CopyFeedback, Modal, State, Tab, ToastKind};
+use super::state::{CopyFeedback, Modal, PromptPhase, State, Tab, ToastKind};
 
 const NAMES: [&str; 9] = [
     "Demo Account",
@@ -56,6 +58,31 @@ fn android_synthetic() -> State {
 }
 
 type Scene = (&'static str, fn(&mut State));
+
+fn push_scene(s: &mut State, phase: PromptPhase) {
+    *s = android_synthetic();
+    s.tab = Tab::Android;
+    s.modal = Some(Modal::MfaPrompt {
+        account_index: 0,
+        suuid: "demo-suuid".to_string(),
+        cluster: "usw2".to_string(),
+        puuid: "demo-puuid-001".to_string(),
+        who: "Demo Account#EUW".to_string(),
+        location: "Mumbai, India".to_string(),
+        geo: Some(("19.076".to_string(), "72.8777".to_string())),
+        location_id: 1,
+        time: "12:34:56".to_string(),
+        phase,
+    });
+}
+
+fn login_scene(s: &mut State, stage: LoginStage) {
+    *s = android_synthetic();
+    s.tab = Tab::Android;
+    let progress = LoginProgress::new(Default::default());
+    progress.advance(stage);
+    s.show_login(progress);
+}
 
 pub const SCENES: &[Scene] = &[
     ("default", |_| {}),
@@ -149,23 +176,7 @@ pub const SCENES: &[Scene] = &[
         s.fcm_status = FcmStatus::Ready;
         s.tab = Tab::Android;
     }),
-    ("android-push", |s| {
-        *s = android_synthetic();
-        s.tab = Tab::Android;
-        s.modal = Some(Modal::MfaPrompt {
-            account_index: 0,
-            suuid: "demo-suuid".to_string(),
-            cluster: "usw2".to_string(),
-            puuid: "demo-puuid-001".to_string(),
-            who: "Demo Account#EUW".to_string(),
-            location: "Location: Mumbai, India".to_string(),
-            geo: Some(("19.076".to_string(), "72.8777".to_string())),
-            location_id: 1,
-            time: "Time: 12:34:56".to_string(),
-            status: None,
-            busy: false,
-        });
-    }),
+    ("android-push", |s| push_scene(s, PromptPhase::Waiting)),
     ("android-qr-pick", |s| {
         *s = android_synthetic();
         s.tab = Tab::Android;
@@ -191,27 +202,65 @@ pub const SCENES: &[Scene] = &[
             suuid: "demo-suuid".to_string(),
             cluster: "usw2".to_string(),
             token: "demo-token".to_string(),
-            location: "Location: Mumbai, India".to_string(),
+            location: "Mumbai, India".to_string(),
             geo: Some(("19.076".to_string(), "72.8777".to_string())),
             location_id: 1,
-            time: Some("Time: 12:34:56".to_string()),
-            status: None,
+            time: Some("12:34:56".to_string()),
             busy: false,
         });
     }),
-    ("android-login-busy", |s| {
-        *s = android_synthetic();
-        s.tab = Tab::Android;
-        s.login_busy = true;
-        s.modal = Some(Modal::LoginBusy);
+    ("android-login-opening", |s| {
+        login_scene(s, LoginStage::Opening)
     }),
-    ("android-info", |s| {
+    ("android-login-busy", |s| {
+        login_scene(s, LoginStage::SigningIn)
+    }),
+    ("android-login-linking", |s| {
+        login_scene(s, LoginStage::Linking)
+    }),
+    ("android-linked", |s| {
         *s = android_synthetic();
         s.tab = Tab::Android;
-        s.modal = Some(Modal::Info {
-            title: "Success".to_string(),
-            message: "2FA added for Demo Account#EUW\n\nPush approval is enabled for this account."
-                .to_string(),
+        s.modal = Some(Modal::Linked {
+            name: "Demo Account#EUW".to_string(),
+            approvals: Ok(()),
+            short_session: false,
+            warn: None,
+        });
+    }),
+    ("android-linked-partial", |s| {
+        *s = android_synthetic();
+        s.tab = Tab::Android;
+        s.modal = Some(Modal::Linked {
+            name: "Demo Account#EUW".to_string(),
+            approvals: Err("This app isn't connected to Riot's push service.".to_string()),
+            short_session: true,
+            warn: None,
+        });
+    }),
+    ("android-push-answering", |s| {
+        push_scene(s, PromptPhase::Answering { approve: true })
+    }),
+    ("android-push-failed", |s| {
+        push_scene(
+            s,
+            PromptPhase::Failed("Riot couldn't be reached".to_string()),
+        )
+    }),
+    ("android-push-expired", |s| {
+        push_scene(s, PromptPhase::Expired)
+    }),
+    ("android-qr-missing", |s| {
+        *s = android_synthetic();
+        s.tab = Tab::Android;
+        s.modal = Some(Modal::Error {
+            title: "No QR code found".to_string(),
+            message:
+                "Show the sign-in QR code from the Riot client on this screen, then scan again."
+                    .to_string(),
+            details: None,
+            show_details: false,
+            action: Some(FlowAction::ScanAgain),
         });
     }),
     ("android-error", |s| {
@@ -225,6 +274,7 @@ pub const SCENES: &[Scene] = &[
                     .to_string(),
             ),
             show_details: true,
+            action: Some(FlowAction::ScanAgain),
         });
     }),
     ("load-error", |s| {
@@ -234,9 +284,35 @@ pub const SCENES: &[Scene] = &[
                 .to_string(),
         );
     }),
+    ("android-guide", |s| {
+        *s = android_synthetic();
+        s.tab = Tab::Android;
+        s.phone_guide_open = true;
+    }),
+    ("android-unavailable", |s| {
+        *s = android_synthetic();
+        s.fcm_status = FcmStatus::Unavailable(
+            "This copy has no push key. Codes and QR sign-in still work.".to_string(),
+        );
+        s.tab = Tab::Android;
+    }),
     ("many-accounts", |s| *s = synthetic(9)),
+    ("awkward-names", |s| {
+        *s = synthetic(5);
+        for (account, name) in s.accounts.iter_mut().zip([
+            "The Longest Riot Account Name Anyone Could Possibly Type Into This Field#EUWEST",
+            "x",
+            "🐉 Dragon",
+            "疾風迅雷#JP1",
+            "Mário Ñandú",
+        ]) {
+            account.name = name.to_string();
+        }
+        s.revealed[0] = true;
+        s.revealed[3] = true;
+    }),
     ("update-available", |s| {
         *s = synthetic(3);
-        s.update.preview("2.2.0");
+        s.update.preview("9.9.0");
     }),
 ];

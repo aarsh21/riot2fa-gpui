@@ -17,15 +17,16 @@ use rune::{CopyError, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, Tx};
 use tempfile::TempDir;
 
 use crate::fcm::FcmStatus;
-use crate::mobile;
+use crate::login::LoginProgress;
+use crate::mobile::{self, FlowAction};
 use crate::totp;
 use crate::vault::{self, Account};
 
-use super::state::{poll, Clock, Modal, State, Tab, ToastKind};
+use super::state::{poll, Clock, Modal, PromptPhase, State, Tab, ToastKind};
 use super::style::{group_seed, RIOT_ACCOUNT_URL};
 use super::update::RELEASES_URL;
 
-const WINDOW: (f32, f32) = (600.0, 660.0);
+const WINDOW: (f32, f32) = crate::WINDOW_SIZE;
 const DT: f64 = 1.0 / 60.0;
 #[cfg(target_os = "linux")]
 const DEMO_SEED: &str = "OJUW65BSMZQS2ZDFNVXS2MBQGE";
@@ -96,7 +97,11 @@ fn demo_state() -> State {
 }
 
 fn runtime(state: State) -> Runtime<State> {
-    let mut rt = crate::app_with_state(state).headless_runtime(WINDOW, Env::new(true, 1.0));
+    runtime_sized(state, WINDOW)
+}
+
+fn runtime_sized(state: State, size: (f32, f32)) -> Runtime<State> {
+    let mut rt = crate::app_with_state(state).headless_runtime(size, Env::new(true, 1.0));
     rt.frame(0.0);
     rt
 }
@@ -191,13 +196,9 @@ fn masked_codes_reveal_copy_and_feedback() {
     let (mut rt, board) = runtime_with_board(state);
 
     assert_eq!(text_of(&rt, "row-code-0"), "••• •••");
-    assert_eq!(text_of(&rt, "row-timer-0"), "05s");
+    assert_eq!(text_of(&rt, "codes-timer"), "5s");
     assert_eq!(find_el(&rt, "row-code-0").text.as_deref(), Some("••• •••"));
     let texts = all_text(&rt);
-    assert!(
-        texts.contains("•••• •••• •••• ••••"),
-        "secret row stays masked"
-    );
     assert!(
         !texts.contains(VECTOR_SEED),
         "raw seed never appears in the list"
@@ -818,16 +819,19 @@ fn android_tab_includes_official_phone_guide_and_scrolls() {
     assert!(rt.find("tab-riot-mobile").is_none());
     assert!(rt.find("mobile-page").is_none());
 
+    assert!(rt.find("android-phone-step-1").is_none());
+    click(&mut rt, "android-phone-header");
+
     let texts = all_text(&rt);
     for expected in [
-        "Official phone app setup",
-        "Open the Riot Account page",
-        "Enable email MFA first",
+        "Use the official phone app instead",
+        "Open your Riot Account page",
+        "Turn on email codes first",
         "Sign in to Riot Mobile on your phone",
         "Choose Activate next to Riot Mobile",
-        "Scan the displayed QR code",
-        "The controls above emulate the same app on this PC.",
-        "Add via Riot login",
+        "Scan the QR code Riot shows",
+        "account.riotgames.com",
+        "Add with Riot login",
         "Sign in with QR",
     ] {
         assert!(
@@ -835,13 +839,11 @@ fn android_tab_includes_official_phone_guide_and_scrolls() {
             "missing merged Android text: {expected}"
         );
     }
-    assert!(texts.contains(RIOT_ACCOUNT_URL));
     for key in [
         "android-page",
         "android-scroll",
         "android-phone-guide",
         "android-phone-header",
-        "android-phone-badge",
         "android-phone-step-1",
         "android-phone-step-2",
         "android-phone-step-3",
@@ -895,7 +897,7 @@ fn long_account_list_scrolls_and_can_be_edited_when_synthetic() {
             .collect(),
     );
     state.freeze_clock(VECTOR_TIME);
-    let mut rt = runtime(state);
+    let mut rt = runtime_sized(state, crate::MIN_SIZE);
 
     let (_, max_y) = rt.scroll_max_f64("accounts-scroll").unwrap();
     assert!(max_y > 100.0, "nine rows exceed the viewport ({max_y})");
@@ -908,8 +910,6 @@ fn long_account_list_scrolls_and_can_be_edited_when_synthetic() {
         after > before,
         "wheel scrolls the accounts list ({before} → {after})"
     );
-
-    assert_eq!(text_of(&rt, "row-timer-0"), "05s");
 }
 
 #[test]
@@ -1195,11 +1195,11 @@ fn release_notice_offers_fixed_release_link_only_when_available() {
     assert!(rt.find("release-notice").is_none());
     assert!(rt.state.update.available().is_none());
 
-    rt.update(|s, _| s.update.preview("2.2.0"));
+    rt.update(|s, _| s.update.preview("9.9.0"));
     rt.frame(0.0);
     assert!(rt.find("release-notice").is_some());
     let texts = all_text(&rt);
-    assert!(texts.contains("Riot 2FA 2.2.0 is available"));
+    assert!(texts.contains("Riot 2FA 9.9.0 is available"));
     assert!(texts.contains(env!("CARGO_PKG_VERSION")));
     assert!(texts.contains("never downloads or installs updates"));
 
@@ -1281,41 +1281,29 @@ fn demo_push(
 
 #[test]
 fn android_tab_shows_controls_listener_status_and_account_states() {
-    let mut rt = runtime(android_state());
+    let mut rt = runtime_sized(android_state(), crate::MIN_SIZE);
 
     press(&mut rt, Key::Command('2'), Mods::CMD);
     assert_eq!(rt.state.tab, Tab::Android);
 
     let texts = all_text(&rt);
     for expected in [
-        "Riot Mobile on desktop",
-        "Emulates the Riot Mobile app",
-        "Push ready",
-        "Add via Riot login",
+        "Ready for sign-in approvals",
+        "Add with Riot login",
         "Sign in with QR",
-        "Login approvals",
-        "Push listener connected",
-        "Android accounts",
-        "1 of 3 with a saved Riot session",
-        "Android ready",
+        "1 of 3 linked to Riot",
+        "Approvals and QR",
         "Codes only",
-        "Only use accounts you own",
-        "Official phone app setup",
-        "Open the Riot Account page",
-        "Enable email MFA first",
-        "Sign in to Riot Mobile on your phone",
-        "Choose Activate next to Riot Mobile",
-        "Scan the displayed QR code",
+        "Only link accounts you own",
+        "Use the official phone app instead",
     ] {
         assert!(texts.contains(expected), "missing Android text: {expected}");
     }
 
     for key in [
         "android-page",
-        "android-header",
         "android-scroll",
         "android-content",
-        "android-actions-card",
         "android-add-login",
         "android-scan-qr",
         "android-push-card",
@@ -1328,10 +1316,6 @@ fn android_tab_shows_controls_listener_status_and_account_states() {
         "android-notice",
         "android-phone-guide",
         "android-phone-header",
-        "android-phone-badge",
-        "android-phone-step-1",
-        "android-phone-step-5",
-        "open-riot-account",
     ] {
         assert!(rt.find(key).is_some(), "missing Android key: {key}");
     }
@@ -1373,7 +1357,7 @@ fn android_qr_requires_a_riot_login_account() {
     click(&mut rt, "android-scan-qr");
     match &rt.state.modal {
         Some(Modal::Error { title, message, .. }) => {
-            assert_eq!(title, "No usable account");
+            assert_eq!(title, "No linked account");
             assert_eq!(
                 message,
                 "QR sign-in needs an account added with Riot login."
@@ -1381,7 +1365,7 @@ fn android_qr_requires_a_riot_login_account() {
         }
         other => panic!("expected no-usable-account error, got {other:?}"),
     }
-    assert!(all_text(&rt).contains("No usable account"));
+    assert!(all_text(&rt).contains("No linked account"));
     assert_eq!(rt.take_url_requests(), Vec::<String>::new());
     click(&mut rt, "error-close");
     assert_eq!(rt.state.modal, None);
@@ -1404,19 +1388,19 @@ fn android_push_prompt_renders_maps_and_queues_next_attempt() {
             who,
             location,
             geo,
-            busy,
+            phase,
             ..
         }) => {
             assert_eq!(suuid, "first");
             assert_eq!(who, "Demo#EUW");
-            assert_eq!(location, "Location: locating…");
+            assert_eq!(location, "Looking up…");
             assert_eq!(geo, &Some(("19.076".to_string(), "72.8777".to_string())));
-            assert!(!busy);
+            assert_eq!(phase, &PromptPhase::Waiting);
         }
         other => panic!("expected push prompt, got {other:?}"),
     }
     assert_eq!(text_of(&rt, "mfa-who"), "Demo#EUW");
-    assert!(text_of(&rt, "mfa-time").starts_with("Time: "));
+    assert_eq!(text_of(&rt, "mfa-time").len(), "12:34:56".len());
     for key in ["mfa-refuse", "mfa-allow", "mfa-map", "mfa-location"] {
         assert!(rt.find(key).is_some(), "missing push prompt key: {key}");
     }
@@ -1430,7 +1414,7 @@ fn android_push_prompt_renders_maps_and_queues_next_attempt() {
     click(&mut rt, "mfa-refuse");
     assert!(matches!(
         &rt.state.modal,
-        Some(Modal::MfaPrompt { suuid, busy, .. }) if suuid == "first" && !busy
+        Some(Modal::MfaPrompt { suuid, phase: PromptPhase::Waiting, .. }) if suuid == "first"
     ));
     assert_eq!(
         rt.state.toast.as_ref().map(|toast| toast.text.as_str()),
@@ -1450,11 +1434,11 @@ fn android_push_prompt_renders_maps_and_queues_next_attempt() {
     frames(&mut rt, 2);
     match &rt.state.modal {
         Some(Modal::MfaPrompt {
-            suuid, who, busy, ..
+            suuid, who, phase, ..
         }) => {
             assert_eq!(suuid, "second");
             assert_eq!(who, "Second#EUW");
-            assert!(!busy);
+            assert_eq!(phase, &PromptPhase::Waiting);
         }
         other => panic!("expected queued push prompt, got {other:?}"),
     }
@@ -1463,6 +1447,24 @@ fn android_push_prompt_renders_maps_and_queues_next_attempt() {
     rt.update(|state, _| state.close_modal());
     frames(&mut rt, 2);
     assert_eq!(rt.state.modal, None);
+}
+
+#[test]
+fn stray_return_never_approves_or_removes() {
+    for (scene, safe) in [
+        ("android-push", "mfa-refuse"),
+        ("android-qr-confirm", "qr-cancel"),
+        ("remove-dialog", "remove-cancel"),
+    ] {
+        let (_, apply) = super::SCENES
+            .iter()
+            .find(|(name, _)| *name == scene)
+            .unwrap();
+        let mut rt = runtime(State::with_accounts(Vec::new()));
+        rt.update(|state, _| apply(state));
+        frames(&mut rt, 3);
+        assert_eq!(rt.presented_focus_key().as_deref(), Some(safe), "{scene}");
+    }
 }
 
 #[test]
@@ -1502,11 +1504,10 @@ fn android_qr_dialogs_show_accounts_location_and_preview_guards() {
         suuid: "suuid".to_string(),
         cluster: "usw2".to_string(),
         token: "demo-token".to_string(),
-        location: "Location: Mumbai, India".to_string(),
+        location: "Mumbai, India".to_string(),
         geo: Some(("19.076".to_string(), "72.8777".to_string())),
         location_id: 1,
-        time: Some("Time: 12:34:56".to_string()),
-        status: None,
+        time: Some("12:34:56".to_string()),
         busy: false,
     });
     let mut rt = runtime(state);
@@ -1514,8 +1515,8 @@ fn android_qr_dialogs_show_accounts_location_and_preview_guards() {
     for expected in [
         "Approve this sign-in?",
         "Demo Account",
-        "Location: Mumbai, India",
-        "Time: 12:34:56",
+        "Mumbai, India",
+        "12:34:56",
     ] {
         assert!(
             texts.contains(expected),
@@ -1554,15 +1555,13 @@ fn android_qr_dialogs_show_accounts_location_and_preview_guards() {
 fn android_info_error_login_and_working_dialogs_render_and_close() {
     let mut state = android_state();
     state.modal = Some(Modal::Info {
-        title: "Success".to_string(),
-        message: "2FA added for Demo Account#EUW\n\nPush approval is enabled for this account."
-            .to_string(),
+        title: "Sign-in approvals are off".to_string(),
+        message: "Demo Account was imported and its codes work.".to_string(),
     });
     let mut rt = runtime(state);
-    assert!(all_text(&rt).contains("2FA added for Demo Account#EUW"));
     assert_eq!(
         text_of(&rt, "info-message"),
-        "2FA added for Demo Account#EUW\n\nPush approval is enabled for this account."
+        "Demo Account was imported and its codes work."
     );
     click(&mut rt, "info-close");
     assert_eq!(rt.state.modal, None);
@@ -1576,6 +1575,7 @@ fn android_info_error_login_and_working_dialogs_render_and_close() {
         message: "CloudSession expired".to_string(),
         details: Some(details.clone()),
         show_details: false,
+        action: Some(FlowAction::ScanAgain),
     });
     let (mut rt, board) = runtime_with_board(state);
     assert!(all_text(&rt).contains("CloudSession expired"));
@@ -1588,14 +1588,16 @@ fn android_info_error_login_and_working_dialogs_render_and_close() {
         rt.state.toast.as_ref().map(|toast| toast.text.as_str()),
         Some("Copied error details")
     );
-    click(&mut rt, "error-close");
+    click(&mut rt, "error-action");
     assert_eq!(rt.state.modal, None);
+    assert_eq!(
+        rt.state.toast.as_ref().map(|toast| toast.text.as_str()),
+        Some("QR screen scanning is unavailable in this preview.")
+    );
 
     let mut state = android_state();
-    state.login_busy = true;
-    state.modal = Some(Modal::LoginBusy);
+    state.show_login(LoginProgress::new(Default::default()));
     let mut rt = runtime(state);
-    assert!(all_text(&rt).contains("A browser window is open"));
     click(&mut rt, "login-cancel");
     assert_eq!(rt.state.modal, None);
     assert!(!rt.state.login_busy);
@@ -1616,13 +1618,13 @@ fn android_info_error_login_and_working_dialogs_render_and_close() {
 
 #[test]
 fn android_scenes_mount_expected_controls() {
-    let expected: [(&str, &[&str]); 8] = [
+    let expected: [(&str, &[&str]); 10] = [
         (
             "android",
             &[
                 "android-page",
                 "android-add-login",
-                "android-listener-badge",
+                "android-listener-status",
             ],
         ),
         (
@@ -1638,8 +1640,13 @@ fn android_scenes_mount_expected_controls() {
             "android-qr-confirm",
             &["qr-confirm-dialog", "qr-allow", "qr-cancel"],
         ),
-        ("android-login-busy", &["login-busy-dialog", "login-cancel"]),
-        ("android-info", &["info-dialog", "info-close"]),
+        ("android-push-expired", &["mfa-status", "mfa-close"]),
+        ("android-login-busy", &["login-dialog", "login-cancel"]),
+        (
+            "android-linked",
+            &["linked-dialog", "linked-approvals", "linked-done"],
+        ),
+        ("android-qr-missing", &["error-dialog", "error-action"]),
         (
             "android-error",
             &["error-dialog", "error-details", "error-close"],

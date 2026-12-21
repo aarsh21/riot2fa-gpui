@@ -1,24 +1,125 @@
-use rune::{col, el, icon, row, text, Color, El, TextStyle, Tx};
+use rune::{col, el, icon, row, text, Color, El, Tx};
 use rune_kit::{
     Button, ButtonVariant, Callout, CalloutVariant, ControlSize, Dialog, Field, Kit, Link, Spinner,
     TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
-use crate::mobile;
+use crate::login::LoginStage;
+use crate::mobile::{self, Approvals, FlowAction};
 use crate::vault::Account;
 
-use super::state::{Modal, State, ToastKind};
-use super::style::{group_seed, inset_ring, BODY, CODE_BOX, OVERLINE, SMALL};
+use super::state::{Modal, PromptPhase, State, ToastKind};
+use super::style::{
+    from_bottom, group_seed, inset_ring, pressable, swap, BODY, CODE_BOX, PAGE_TITLE, ROW_NAME,
+    SECTION, SMALL,
+};
+use super::view::account_avatar;
 
-const DIALOG_WIDTH: f32 = 480.0;
-const DIALOG_BODY_GAP: f32 = 14.0;
+const DIALOG_WIDTH: f32 = 420.0;
+const DIALOG_BODY_GAP: f32 = 16.0;
 
 fn action_button(label: &str, variant: ButtonVariant) -> Button {
     Button::new(label)
         .variant(variant)
         .control_size(ControlSize::Large)
         .press_on_return(true)
+}
+
+fn note(title: &str, body: &str, ink: Color, k: &Kit, key: &str) -> El {
+    row()
+        .key(key.to_string())
+        .w_full()
+        .gap(10.0)
+        .items_start()
+        .child(icon(&ic::WARNING, 16.0).color(ink).mt(1.0).a11y_hidden())
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .items_start()
+                .child(
+                    text(title.to_string())
+                        .font(SECTION)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full(),
+                )
+                .child(
+                    text(body.to_string())
+                        .font(SMALL)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                ),
+        )
+}
+
+fn account_heading(name: &str, k: &Kit, key: &str) -> El {
+    row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(account_avatar(name, 36.0, k))
+        .child(
+            text(name.to_string())
+                .key(key.to_string())
+                .font(PAGE_TITLE)
+                .color(k.c.text_base)
+                .wrap_anywhere()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+}
+
+fn fact(label: &str, value: &str, trailing: Option<El>, k: &Kit, key: &str) -> El {
+    let mut line = row()
+        .w_full()
+        .gap(12.0)
+        .items_start()
+        .child(
+            text(label.to_string())
+                .font(BODY)
+                .color(k.c.text_muted)
+                .w(68.0),
+        )
+        .child(
+            text(value.to_string())
+                .key(key.to_string())
+                .font(BODY)
+                .color(k.c.text_base)
+                .wrap()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+    if let Some(trailing) = trailing {
+        line = line.child(trailing.mt(2.0));
+    }
+    line
+}
+
+fn map_link(geo: Option<&(String, String)>, k: &Kit, key: &str) -> Option<El> {
+    let (lat, lon) = geo?;
+    let url = mobile::maps_url(lat, lon)?;
+    Some(
+        Link::new("View map")
+            .href(url)
+            .control_size(ControlSize::Small)
+            .build(k)
+            .key(key.to_string()),
+    )
+}
+
+fn choice_footer(refuse: El, allow: El) -> El {
+    row()
+        .w_full()
+        .gap(8.0)
+        .child(refuse.grow(1.0))
+        .child(allow.grow(1.0))
 }
 
 fn footer(leading: El, trailing: El) -> El {
@@ -36,9 +137,11 @@ fn spread_footer(leading: El, trailing: El) -> El {
 }
 
 fn cancel_button(k: &Kit) -> El {
-    action_button("Cancel", ButtonVariant::Ghost)
-        .on_press(|s: &mut State| s.close_modal())
-        .build(k)
+    pressable(
+        action_button("Cancel", ButtonVariant::Ghost)
+            .on_press(|s: &mut State| s.close_modal())
+            .build(k),
+    )
 }
 
 fn save_error_callout(error: &str, k: &Kit, key: &str) -> El {
@@ -91,33 +194,28 @@ pub fn mount(state: &State, k: &Kit, layers: &mut Vec<El>) {
         Modal::ConfirmRemove { index, error } => {
             confirm_remove_dialog(state, *index, error.as_deref(), k, layers)
         }
-        Modal::LoginBusy => login_busy_dialog(k, layers),
+        Modal::Login { stage } => login_dialog(*stage, k, layers),
+        Modal::Linked {
+            name,
+            approvals,
+            short_session,
+            warn,
+        } => linked_dialog(name, approvals, *short_session, warn.as_deref(), k, layers),
         Modal::Working { title, message } => working_dialog(title, message, k, layers),
         Modal::MfaPrompt {
             who,
             location,
             geo,
             time,
-            status,
-            busy,
+            phase,
             ..
-        } => mfa_prompt_dialog(
-            who,
-            location,
-            geo.as_ref(),
-            time,
-            status.as_deref(),
-            *busy,
-            k,
-            layers,
-        ),
+        } => mfa_prompt_dialog(who, location, geo.as_ref(), time, phase, k, layers),
         Modal::QrPick { usable, .. } => qr_pick_dialog(state, usable, k, layers),
         Modal::QrConfirm {
             name,
             location,
             geo,
             time,
-            status,
             busy,
             ..
         } => qr_confirm_dialog(
@@ -125,7 +223,6 @@ pub fn mount(state: &State, k: &Kit, layers: &mut Vec<El>) {
             location,
             geo.as_ref(),
             time.as_deref(),
-            status.as_deref(),
             *busy,
             k,
             layers,
@@ -136,7 +233,16 @@ pub fn mount(state: &State, k: &Kit, layers: &mut Vec<El>) {
             message,
             details,
             show_details,
-        } => error_dialog(title, message, details.as_deref(), *show_details, k, layers),
+            action,
+        } => error_dialog(
+            title,
+            message,
+            details.as_deref(),
+            *show_details,
+            *action,
+            k,
+            layers,
+        ),
     }
 }
 
@@ -189,11 +295,13 @@ fn add_manual_dialog(state: &State, k: &Kit, layers: &mut Vec<El>) {
     }
 
     let cancel = cancel_button(k).key("manual-cancel");
-    let submit = action_button("Add account", ButtonVariant::Submit)
-        .icon(&ic::PLUS)
-        .on_press(|s: &mut State| s.submit_manual())
-        .build(k)
-        .key("manual-submit");
+    let submit = pressable(
+        action_button("Add account", ButtonVariant::Submit)
+            .icon(&ic::PLUS)
+            .on_press(|s: &mut State| s.submit_manual())
+            .build(k),
+    )
+    .key("manual-submit");
 
     Dialog::new("add-account", "Add account")
         .description("Add a Riot account using the secret you already have.")
@@ -232,12 +340,13 @@ fn import_dialog(state: &State, k: &Kit, layers: &mut Vec<El>) {
         .build(k)
         .key("import-code-field");
 
-    let warning = Callout::new()
-        .variant(CalloutVariant::Warning)
-        .title("Only import codes you trust")
-        .description("A share code contains an account's secret. Never paste one from someone you don't trust.")
-        .build(k)
-        .key("import-warning");
+    let warning = note(
+        "Only import codes you trust",
+        "A share code contains an account's secret. Never paste one from someone you don't trust.",
+        k.c.warning.icon,
+        k,
+        "import-warning",
+    );
 
     let mut body = col()
         .w_full()
@@ -249,14 +358,16 @@ fn import_dialog(state: &State, k: &Kit, layers: &mut Vec<El>) {
     }
 
     let cancel = cancel_button(k).key("import-cancel");
-    let submit = action_button("Import account", ButtonVariant::Submit)
-        .icon(&ic::DOWNLOAD)
-        .on_press(|s: &mut State| s.submit_import())
-        .build(k)
-        .key("import-submit");
+    let submit = pressable(
+        action_button("Import account", ButtonVariant::Submit)
+            .icon(&ic::DOWNLOAD)
+            .on_press(|s: &mut State| s.submit_import())
+            .build(k),
+    )
+    .key("import-submit");
 
     Dialog::new("import-share", "Import share code")
-        .description("Add an account from a local RIOT2FA1- share code.")
+        .description("Add an account shared from another copy of Riot 2FA.")
         .open(true)
         .width(DIALOG_WIDTH)
         .fit()
@@ -272,17 +383,18 @@ fn view_secret_dialog(state: &State, index: usize, k: &Kit, layers: &mut Vec<El>
     let Some(account) = state.accounts.get(index) else {
         return;
     };
-    let label = text("SECRET KEY")
-        .font(OVERLINE)
+    let label = text("Secret key")
+        .font(SMALL)
         .color(k.c.text_muted)
         .key("secret-label");
     let secret = mono_box(&group_seed(&account.seed), k, "secret-value");
-    let warning = Callout::new()
-        .variant(CalloutVariant::Warning)
-        .title("Treat this like a password")
-        .description("Anyone with this secret can generate this account's 2FA codes. Never share it or enter it on an untrusted site.")
-        .build(k)
-        .key("secret-warning");
+    let warning = note(
+        "Treat this like a password",
+        "Anyone with this secret can generate this account's 2FA codes. Never share it or enter it on an untrusted site.",
+        k.c.warning.icon,
+        k,
+        "secret-warning",
+    );
     let mut body = col()
         .w_full()
         .gap(DIALOG_BODY_GAP)
@@ -292,15 +404,19 @@ fn view_secret_dialog(state: &State, index: usize, k: &Kit, layers: &mut Vec<El>
         body = body.child(copy_error_callout(error, k, "secret-copy-error"));
     }
 
-    let close = action_button("Close", ButtonVariant::Ghost)
-        .on_press(|s: &mut State| s.close_modal())
-        .build(k)
-        .key("secret-close");
-    let copy = action_button("Copy secret", ButtonVariant::Submit)
-        .icon(&ic::COPY)
-        .on_press(|s: &mut State, tx: &mut Tx| s.copy_modal_secret(tx))
-        .build(k)
-        .key("secret-copy");
+    let close = pressable(
+        action_button("Close", ButtonVariant::Ghost)
+            .on_press(|s: &mut State| s.close_modal())
+            .build(k),
+    )
+    .key("secret-close");
+    let copy = pressable(
+        action_button("Copy secret", ButtonVariant::Submit)
+            .icon(&ic::COPY)
+            .on_press(|s: &mut State, tx: &mut Tx| s.copy_modal_secret(tx))
+            .build(k),
+    )
+    .key("secret-copy");
 
     Dialog::new("view-secret", "Account secret")
         .description(account.name.clone())
@@ -319,35 +435,40 @@ fn share_dialog(state: &State, index: usize, code: &str, k: &Kit, layers: &mut V
     let Some(account) = state.accounts.get(index) else {
         return;
     };
-    let warning = Callout::new()
-        .variant(CalloutVariant::Warning)
-        .title("Keep this share code secret")
-        .description("Anyone with this code can generate this account's 2FA codes. Only share it with yourself or someone you trust.")
-        .build(k)
-        .key("share-warning");
-    let code_label = text("SHARE CODE").font(OVERLINE).color(k.c.text_muted);
+    let warning = note(
+        "Keep this share code secret",
+        "Anyone with this code can generate this account's 2FA codes. Only share it with yourself or someone you trust.",
+        k.c.warning.icon,
+        k,
+        "share-warning",
+    );
+    let code_label = text("Share code").font(SMALL).color(k.c.text_muted);
     let code_box = mono_box(code, k, "share-code-value");
     let mut body = col()
         .w_full()
         .gap(DIALOG_BODY_GAP)
-        .child(warning)
-        .child(col().w_full().gap(6.0).child(code_label).child(code_box));
+        .child(col().w_full().gap(6.0).child(code_label).child(code_box))
+        .child(warning);
     if let Some(error) = state.share_copy_error.as_deref() {
         body = body.child(copy_error_callout(error, k, "share-copy-error"));
     }
 
-    let close = action_button("Close", ButtonVariant::Ghost)
-        .on_press(|s: &mut State| s.close_modal())
-        .build(k)
-        .key("share-close");
-    let copy = action_button("Copy code", ButtonVariant::Submit)
-        .icon(&ic::COPY)
-        .on_press(|s: &mut State, tx: &mut Tx| s.copy_share_code(tx))
-        .build(k)
-        .key("share-copy");
+    let close = pressable(
+        action_button("Close", ButtonVariant::Ghost)
+            .on_press(|s: &mut State| s.close_modal())
+            .build(k),
+    )
+    .key("share-close");
+    let copy = pressable(
+        action_button("Copy code", ButtonVariant::Submit)
+            .icon(&ic::COPY)
+            .on_press(|s: &mut State, tx: &mut Tx| s.copy_share_code(tx))
+            .build(k),
+    )
+    .key("share-copy");
 
     Dialog::new("share-account", "Share account")
-        .description(format!("{} · RIOT2FA1- share code", account.name))
+        .description(account.name.clone())
         .open(true)
         .width(DIALOG_WIDTH)
         .fit()
@@ -369,23 +490,26 @@ fn confirm_remove_dialog(
     let Some(account) = state.accounts.get(index) else {
         return;
     };
-    let warning = Callout::new()
-        .variant(CalloutVariant::Danger)
-        .title("This cannot be undone")
-        .description("Its local codes will stop working here. Make sure you have another way to sign in before removing it.")
-        .build(k)
-        .key("remove-warning");
+    let warning = note(
+        "This cannot be undone",
+        "Its local codes will stop working here. Make sure you have another way to sign in before removing it.",
+        k.c.danger.icon,
+        k,
+        "remove-warning",
+    );
     let mut body = col().w_full().gap(DIALOG_BODY_GAP).child(warning);
     if let Some(error) = save_error {
         body = body.child(save_error_callout(error, k, "remove-save-error"));
     }
 
-    let cancel = cancel_button(k).key("remove-cancel");
-    let remove = action_button("Remove account", ButtonVariant::Danger)
-        .icon(&ic::TRASH)
-        .on_press(|s: &mut State| s.confirm_remove())
-        .build(k)
-        .key("remove-submit");
+    let cancel = cancel_button(k).autofocus().key("remove-cancel");
+    let remove = pressable(
+        action_button("Remove account", ButtonVariant::Danger)
+            .icon(&ic::TRASH)
+            .on_press(|s: &mut State| s.confirm_remove())
+            .build(k),
+    )
+    .key("remove-submit");
 
     Dialog::alert("confirm-remove", "Remove account?")
         .description(format!(
@@ -403,54 +527,217 @@ fn confirm_remove_dialog(
         .build(k, layers);
 }
 
-fn login_busy_dialog(k: &Kit, layers: &mut Vec<El>) {
-    let message = row()
-        .w_full()
-        .gap(10.0)
-        .items_start()
-        .child(
+const LOGIN_STEPS: [&str; 3] = [
+    "Open the sign-in window",
+    "Sign in to Riot in that window",
+    "Turn on 2FA and save the account",
+];
+
+fn login_step(index: usize, current: usize, label: &str, k: &Kit) -> El {
+    let (state, mark, ink) = if index < current {
+        (
+            "done",
+            icon(&ic::CHECK, 16.0).color(k.c.success.icon),
+            k.c.text_muted,
+        )
+    } else if index == current {
+        (
+            "current",
             Spinner::new()
-                .size(18.0)
+                .size(16.0)
                 .color(k.c.icon_muted)
                 .essential(true)
-                .build(k)
-                .mt(1.0),
+                .build(k),
+            k.c.text_base,
         )
+    } else {
+        (
+            "next",
+            el().size(6.0, 6.0).radius(3.0).fill(k.c.layer_03),
+            k.c.text_faint,
+        )
+    };
+    row()
+        .key(format!("login-step-{}", index + 1))
+        .w_full()
+        .h(24.0)
+        .gap(10.0)
+        .center_y()
         .child(
-            text("A browser window is open. Sign in to Riot there — this dialog finishes automatically once you're signed in.")
-                .key("login-busy-message")
-                .font(BODY)
-                .color(k.c.text_base)
-                .wrap()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        );
+            el().size(16.0, 16.0).center().child(
+                mark.key(format!("login-mark-{state}"))
+                    .transition(swap())
+                    .a11y_hidden(),
+            ),
+        )
+        .child(text(label.to_string()).font(BODY).color(ink))
+}
+
+fn login_dialog(stage: LoginStage, k: &Kit, layers: &mut Vec<El>) {
+    let current = match stage {
+        LoginStage::Opening | LoginStage::Cancelled => 0,
+        LoginStage::SigningIn => 1,
+        LoginStage::Linking => 2,
+    };
+    let linking = stage == LoginStage::Linking;
+    let mut steps = col()
+        .key("login-steps")
+        .role("status")
+        .w_full()
+        .gap(6.0)
+        .items_start();
+    for (index, label) in LOGIN_STEPS.into_iter().enumerate() {
+        steps = steps.child(login_step(index, current, label, k));
+    }
     let body = col()
         .w_full()
-        .gap(10.0)
+        .gap(DIALOG_BODY_GAP)
         .items_start()
-        .child(message)
+        .child(steps)
         .child(
-            text("Riot requires email-based 2FA to be enabled on the account before Riot Mobile can be activated.")
-                .key("login-busy-note")
-                .font(SMALL)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
+            text(if linking {
+                "This can take up to a minute. Keep Riot 2FA open."
+            } else {
+                "Your Riot account needs email codes turned on first."
+            })
+            .key("login-note")
+            .font(SMALL)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
         );
-    let cancel = cancel_button(k).key("login-cancel");
-    Dialog::new("login-busy", "Add via Riot login")
-        .description("Enable Riot Mobile on this account from your desktop.")
+    let cancel = pressable(
+        action_button("Cancel", ButtonVariant::Ghost)
+            .disabled(linking)
+            .on_press(|s: &mut State| s.close_modal())
+            .build(k),
+    )
+    .key("login-cancel");
+    Dialog::new("login", "Add with Riot login")
+        .description("This app never sees your Riot password.")
         .open(true)
         .width(DIALOG_WIDTH)
         .fit()
         .body_padded(true)
         .body_scrollable(true)
+        .close_button(!linking)
         .click_outside(false)
         .on_close(|s: &mut State| s.close_modal())
         .child(body)
         .footer(row().gap(8.0).child(cancel))
+        .build(k, layers);
+}
+
+fn capability(label: &str, status: &str, working: bool, k: &Kit, key: &str) -> El {
+    let mark = if working {
+        icon(&ic::CHECK, 16.0).color(k.c.success.icon)
+    } else {
+        icon(&ic::WARNING, 16.0).color(k.c.warning.icon)
+    };
+    row()
+        .key(key.to_string())
+        .w_full()
+        .h(24.0)
+        .gap(10.0)
+        .center_y()
+        .child(mark.a11y_hidden())
+        .child(
+            text(label.to_string())
+                .font(BODY)
+                .color(k.c.text_base)
+                .grow(1.0),
+        )
+        .child(text(status.to_string()).font(SMALL).color(k.c.text_muted))
+}
+
+fn linked_dialog(
+    name: &str,
+    approvals: &Approvals,
+    short_session: bool,
+    warn: Option<&str>,
+    k: &Kit,
+    layers: &mut Vec<El>,
+) {
+    let approval_status = if approvals.is_ok() { "Ready" } else { "Off" };
+    let qr_status = if short_session {
+        "For a few days"
+    } else {
+        "Ready"
+    };
+    let mut body = col()
+        .w_full()
+        .gap(DIALOG_BODY_GAP)
+        .items_start()
+        .child(account_heading(name, k, "linked-name"))
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(capability(
+                    "Codes",
+                    if warn.is_none() {
+                        "Ready"
+                    } else {
+                        "Not confirmed"
+                    },
+                    warn.is_none(),
+                    k,
+                    "linked-codes",
+                ))
+                .child(capability(
+                    "Sign-in approvals",
+                    approval_status,
+                    approvals.is_ok(),
+                    k,
+                    "linked-approvals",
+                ))
+                .child(capability(
+                    "QR sign-in",
+                    qr_status,
+                    !short_session,
+                    k,
+                    "linked-qr",
+                )),
+        );
+    let mut notes = Vec::new();
+    if let Some(warn) = warn {
+        notes.push(warn.to_string());
+    }
+    if let Err(reason) = approvals {
+        notes.push(reason.clone());
+    }
+    if short_session {
+        notes.push(
+            "“Stay signed in” was off, so Riot ends QR sign-in after a few days. Codes keep working."
+                .to_string(),
+        );
+    }
+    for (index, line) in notes.into_iter().enumerate() {
+        body = body.child(
+            text(line)
+                .key(format!("linked-note-{index}"))
+                .font(SMALL)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    }
+    let done = pressable(
+        action_button("Done", ButtonVariant::Submit)
+            .on_press(|s: &mut State| s.close_modal())
+            .build(k),
+    )
+    .autofocus()
+    .key("linked-done");
+    Dialog::new("linked", "Account added")
+        .open(true)
+        .width(DIALOG_WIDTH)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .on_close(|s: &mut State| s.close_modal())
+        .child(body)
+        .footer(row().gap(8.0).child(done))
         .build(k, layers);
 }
 
@@ -498,10 +785,12 @@ fn info_dialog(title: &str, message: &str, k: &Kit, layers: &mut Vec<El>) {
             .wrap()
             .w_full(),
     );
-    let close = action_button("Close", ButtonVariant::Submit)
-        .on_press(|s: &mut State| s.close_modal())
-        .build(k)
-        .key("info-close");
+    let close = pressable(
+        action_button("Close", ButtonVariant::Submit)
+            .on_press(|s: &mut State| s.close_modal())
+            .build(k),
+    )
+    .key("info-close");
     Dialog::new("info", title.to_string())
         .open(true)
         .width(DIALOG_WIDTH)
@@ -519,6 +808,7 @@ fn error_dialog(
     message: &str,
     details: Option<&str>,
     show_details: bool,
+    action: Option<FlowAction>,
     k: &Kit,
     layers: &mut Vec<El>,
 ) {
@@ -531,35 +821,60 @@ fn error_dialog(
             .w_full(),
     );
     if let Some(details) = details {
-        let toggle = action_button(
-            if show_details {
-                "Hide details"
-            } else {
-                "Show details"
-            },
-            ButtonVariant::Ghost,
+        let toggle = pressable(
+            action_button(
+                if show_details {
+                    "Hide details"
+                } else {
+                    "Show details"
+                },
+                ButtonVariant::Ghost,
+            )
+            .on_press(|s: &mut State| s.toggle_error_details())
+            .build(k),
         )
-        .on_press(|s: &mut State| s.toggle_error_details())
-        .build(k)
-        .key("error-toggle-details");
+        .key("error-toggle-details")
+        .ml(-14.0);
         body = body.child(toggle);
         if show_details {
             body = body.child(mono_box(details, k, "error-details"));
         }
     }
-    let close = action_button("Close", ButtonVariant::Submit)
+    let close = pressable(
+        action_button(
+            "Close",
+            if action.is_some() {
+                ButtonVariant::Ghost
+            } else {
+                ButtonVariant::Submit
+            },
+        )
         .on_press(|s: &mut State| s.close_modal())
-        .build(k)
-        .key("error-close");
+        .build(k),
+    )
+    .key("error-close");
+    let mut buttons = row().gap(8.0).items_center().child(close);
+    if let Some(action) = action {
+        buttons = buttons.child(
+            pressable(
+                action_button(action.label(), ButtonVariant::Submit)
+                    .on_press(|s: &mut State, tx: &mut Tx| s.run_error_action(tx))
+                    .build(k),
+            )
+            .key("error-action"),
+        );
+    }
     let footer = if details.is_some() {
-        let copy = action_button("Copy details", ButtonVariant::Ghost)
-            .icon(&ic::COPY)
-            .on_press(|s: &mut State, tx: &mut Tx| s.copy_error_details(tx))
-            .build(k)
-            .key("error-copy-details");
-        spread_footer(copy, close)
+        let copy = pressable(
+            action_button("Copy details", ButtonVariant::Ghost)
+                .icon(&ic::COPY)
+                .on_press(|s: &mut State, tx: &mut Tx| s.copy_error_details(tx))
+                .build(k),
+        )
+        .key("error-copy-details");
+        spread_footer(copy, buttons)
     } else {
-        row().gap(8.0).child(close)
+        buttons
     };
     Dialog::alert("error", title.to_string())
         .open(true)
@@ -573,77 +888,98 @@ fn error_dialog(
         .build(k, layers);
 }
 
+fn prompt_note(value: &str, ink: Color, key: &str) -> El {
+    text(value.to_string())
+        .key(key.to_string())
+        .font(SMALL)
+        .color(ink)
+        .wrap()
+        .w_full()
+}
+
 fn mfa_prompt_dialog(
     who: &str,
     location: &str,
     geo: Option<&(String, String)>,
     time: &str,
-    status: Option<&str>,
-    busy: bool,
+    phase: &PromptPhase,
     k: &Kit,
     layers: &mut Vec<El>,
 ) {
-    let mut location_row = row().w_full().gap(8.0).items_center().child(
-        text(location.to_string())
-            .key("mfa-location")
-            .font(BODY)
-            .color(k.c.text_muted)
-            .wrap()
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0),
-    );
-    if let Some((lat, lon)) = geo {
-        if let Some(url) = mobile::maps_url(lat, lon) {
-            location_row = location_row.child(
-                Link::new("View map")
-                    .href(url)
-                    .control_size(ControlSize::Small)
-                    .build(k)
-                    .key("mfa-map"),
-            );
-        }
-    }
-    let mut body = col()
+    let note = match phase {
+        PromptPhase::Waiting | PromptPhase::Answering { .. } => prompt_note(
+            "If this isn't you, refuse it and change your Riot password.",
+            k.c.text_muted,
+            "mfa-note",
+        ),
+        PromptPhase::Failed(reason) => prompt_note(
+            &format!("{reason}. Try again."),
+            k.c.danger.fg,
+            "mfa-status",
+        ),
+        PromptPhase::Expired => prompt_note(
+            "This sign-in expired or was already answered.",
+            k.c.warning.fg,
+            "mfa-status",
+        ),
+    };
+    let body = col()
         .w_full()
-        .gap(8.0)
+        .gap(DIALOG_BODY_GAP)
         .items_start()
+        .child(account_heading(who, k, "mfa-who"))
         .child(
-            text(who.to_string())
-                .key("mfa-who")
-                .font(TextStyle::new(15.0, 600.0).lh(20.0).tracking(-0.1))
-                .color(k.c.text_base)
-                .wrap()
-                .w_full(),
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(fact(
+                    "Location",
+                    location,
+                    map_link(geo, k, "mfa-map"),
+                    k,
+                    "mfa-location",
+                ))
+                .child(fact("Time", time, None, k, "mfa-time")),
         )
-        .child(location_row)
-        .child(
-            text(time.to_string())
-                .key("mfa-time")
-                .font(SMALL)
-                .color(k.c.text_faint),
-        );
-    if let Some(status) = status {
-        body = body.child(
-            text(status.to_string())
-                .key("mfa-status")
-                .font(SMALL)
-                .color(k.c.warning.fg)
-                .wrap()
-                .w_full(),
-        );
-    }
-    let refuse = action_button("Refuse", ButtonVariant::Ghost)
-        .disabled(busy)
-        .on_press(|s: &mut State| s.respond_mfa(false))
-        .build(k)
+        .child(note);
+    let footer = if *phase == PromptPhase::Expired {
+        row().gap(8.0).child(
+            pressable(
+                action_button("Close", ButtonVariant::Submit)
+                    .on_press(|s: &mut State| s.close_modal())
+                    .build(k),
+            )
+            .autofocus()
+            .key("mfa-close"),
+        )
+    } else {
+        let busy = matches!(phase, PromptPhase::Answering { .. });
+        let refusing = *phase == PromptPhase::Answering { approve: false };
+        let allowing = *phase == PromptPhase::Answering { approve: true };
+        let refuse = pressable(
+            action_button(
+                if refusing { "Refusing…" } else { "Refuse" },
+                ButtonVariant::Neutral,
+            )
+            .disabled(busy)
+            .on_press(|s: &mut State| s.respond_mfa(false))
+            .build(k),
+        )
+        .autofocus()
         .key("mfa-refuse");
-    let allow = action_button("Allow", ButtonVariant::Submit)
-        .disabled(busy)
-        .on_press(|s: &mut State| s.respond_mfa(true))
-        .build(k)
+        let allow = pressable(
+            action_button(
+                if allowing { "Allowing…" } else { "Allow" },
+                ButtonVariant::Submit,
+            )
+            .disabled(busy)
+            .on_press(|s: &mut State| s.respond_mfa(true))
+            .build(k),
+        )
         .key("mfa-allow");
-    Dialog::alert("mfa-prompt", "Login attempt")
+        choice_footer(refuse, allow)
+    };
+    Dialog::alert("mfa-prompt", "Is this you signing in?")
         .open(true)
         .width(DIALOG_WIDTH)
         .fit()
@@ -651,7 +987,7 @@ fn mfa_prompt_dialog(
         .body_scrollable(true)
         .on_close(|s: &mut State| s.close_modal())
         .child(body)
-        .footer(spread_footer(refuse, allow))
+        .footer(footer)
         .build(k, layers);
 }
 
@@ -686,15 +1022,39 @@ fn qr_pick_labels(accounts: &[Account], usable: &[usize]) -> Vec<(usize, String)
 fn qr_pick_dialog(state: &State, usable: &[usize], k: &Kit, layers: &mut Vec<El>) {
     let mut list = col().key("qr-pick-list").w_full().gap(6.0);
     for (account_index, label) in qr_pick_labels(&state.accounts, usable) {
-        let button = Button::new(label)
-            .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Large)
-            .press_on_return(true)
-            .on_press(move |s: &mut State| s.pick_qr_account(account_index))
-            .build(k)
-            .w_full()
-            .key(format!("qr-pick-{account_index}"));
-        list = list.child(button);
+        list = list.child(
+            pressable(
+                row()
+                    .role("button")
+                    .label(label.clone())
+                    .w_full()
+                    .h(48.0)
+                    .px(10.0)
+                    .gap(12.0)
+                    .center_y()
+                    .radius(k.radius.md)
+                    .fill(k.c.layer_02)
+                    .hover(k.c.hover)
+                    .press_on_return()
+                    .on_press(move |s: &mut State| s.pick_qr_account(account_index))
+                    .child(account_avatar(&label, 28.0, k))
+                    .child(
+                        text(label)
+                            .font(ROW_NAME)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        icon(&ic::OUTLINE_CHEVRON_RIGHT, 16.0)
+                            .color(k.c.icon_faint)
+                            .a11y_hidden(),
+                    ),
+            )
+            .key(format!("qr-pick-{account_index}")),
+        );
     }
     let cancel = cancel_button(k).key("qr-pick-cancel");
     Dialog::new("qr-pick", "Sign in with QR")
@@ -715,73 +1075,49 @@ fn qr_confirm_dialog(
     location: &str,
     geo: Option<&(String, String)>,
     time: Option<&str>,
-    status: Option<&str>,
     busy: bool,
     k: &Kit,
     layers: &mut Vec<El>,
 ) {
-    let mut location_row = row().w_full().gap(8.0).items_center().child(
-        text(location.to_string())
-            .key("qr-location")
-            .font(BODY)
-            .color(k.c.text_muted)
-            .wrap()
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0),
-    );
-    if let Some((lat, lon)) = geo {
-        if let Some(url) = mobile::maps_url(lat, lon) {
-            location_row = location_row.child(
-                Link::new("View map")
-                    .href(url)
-                    .control_size(ControlSize::Small)
-                    .build(k)
-                    .key("qr-map"),
-            );
-        }
-    }
-    let mut body = col()
-        .w_full()
-        .gap(8.0)
-        .items_start()
-        .child(
-            text(name.to_string())
-                .key("qr-confirm-name")
-                .font(TextStyle::new(15.0, 600.0).lh(20.0).tracking(-0.1))
-                .color(k.c.text_base)
-                .wrap()
-                .w_full(),
-        )
-        .child(location_row);
+    let mut facts = col().w_full().gap(6.0).child(fact(
+        "Location",
+        location,
+        map_link(geo, k, "qr-map"),
+        k,
+        "qr-location",
+    ));
     if let Some(time) = time {
-        body = body.child(
-            text(time.to_string())
-                .key("qr-time")
-                .font(SMALL)
-                .color(k.c.text_faint),
-        );
+        facts = facts.child(fact("Time", time, None, k, "qr-time"));
     }
-    if let Some(status) = status {
-        body = body.child(
-            text(status.to_string())
-                .key("qr-status")
-                .font(SMALL)
-                .color(k.c.warning.fg)
-                .wrap()
-                .w_full(),
-        );
-    }
-    let cancel = action_button("Cancel", ButtonVariant::Ghost)
-        .disabled(busy)
-        .on_press(|s: &mut State| s.close_modal())
-        .build(k)
-        .key("qr-cancel");
-    let allow = action_button("Allow", ButtonVariant::Submit)
+    let body = col()
+        .w_full()
+        .gap(DIALOG_BODY_GAP)
+        .items_start()
+        .child(account_heading(name, k, "qr-confirm-name"))
+        .child(facts)
+        .child(prompt_note(
+            "Only allow this if you opened the QR code yourself.",
+            k.c.text_muted,
+            "qr-note",
+        ));
+    let cancel = pressable(
+        action_button("Cancel", ButtonVariant::Neutral)
+            .disabled(busy)
+            .on_press(|s: &mut State| s.close_modal())
+            .build(k),
+    )
+    .autofocus()
+    .key("qr-cancel");
+    let allow = pressable(
+        action_button(
+            if busy { "Allowing…" } else { "Allow" },
+            ButtonVariant::Submit,
+        )
         .disabled(busy)
         .on_press(|s: &mut State| s.approve_qr_signin())
-        .build(k)
-        .key("qr-allow");
+        .build(k),
+    )
+    .key("qr-allow");
     Dialog::alert("qr-confirm", "Approve this sign-in?")
         .open(true)
         .width(DIALOG_WIDTH)
@@ -790,7 +1126,7 @@ fn qr_confirm_dialog(
         .body_scrollable(true)
         .on_close(|s: &mut State| s.close_modal())
         .child(body)
-        .footer(spread_footer(cancel, allow))
+        .footer(choice_footer(cancel, allow))
         .build(k, layers);
 }
 
@@ -800,32 +1136,32 @@ pub fn toast_layer(state: &State, k: &Kit) -> Option<El> {
         ToastKind::Success => (&ic::CIRCLE_CHECK, k.c.success.icon, "status"),
         ToastKind::Error => (&ic::CIRCLE_X, k.c.danger.icon, "alert"),
     };
-    let text_style = TextStyle::new(12.5, 500.0).lh(18.0).tracking(-0.02);
     let pill = row()
         .key(format!("toast-{}", toast.until_ms))
         .role(role)
-        .h(38.0)
+        .h(40.0)
         .px(14.0)
-        .gap(8.0)
+        .gap(9.0)
         .center_y()
         .radius(k.radius.lg)
-        .fill(k.c.layer_02)
-        .box_shadow(inset_ring(k))
+        .fill(k.c.layer_03)
+        .transition(swap())
         .child(icon(glyph, 16.0).color(ink))
         .child(
             text(toast.text.clone())
-                .font(text_style)
-                .color(Color::WHITE)
-                .max_w(420.0)
+                .font(SECTION)
+                .color(k.c.text_base)
+                .max_w(400.0)
                 .truncate(),
         );
     let pill = k.elevate(pill, &k.elevation.floating);
     Some(
         row()
             .key("toast-layer")
-            .pin(Some(0.0), None, Some(0.0), Some(22.0))
+            .pin(Some(16.0), None, Some(16.0), Some(18.0))
             .justify_center()
             .items_center()
+            .transition(from_bottom())
             .child(pill),
     )
 }
