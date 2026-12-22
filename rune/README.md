@@ -170,8 +170,9 @@ headless runs. In a desktop launch:
   `Cancelled`) behind one lock. The browser session races against cancellation,
   the browser exiting, and a 10-minute timeout. Moving to `Linking` and cancelling
   exclude each other: once Riot may have turned on 2FA the dialog cannot be
-  dismissed, and a failed save shows the new secret. Quitting from the tray during
-  `Linking` can still lose it.
+  dismissed, and a failed save shows the new secret. Quit and window close are
+  refused until the save finishes. Force-closing the process during `Linking`,
+  which setup does to a copy that ignores its close request, can still lose it.
 
 ## Storage, keyring, and recovery
 

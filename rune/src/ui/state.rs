@@ -1265,8 +1265,11 @@ impl State {
         self.login = progress;
     }
 
-    pub fn is_linking(&self) -> bool {
-        self.login_busy && self.login.stage() == LoginStage::Linking
+    pub fn ready_to_quit(&mut self) -> bool {
+        if matches!(self.pending_save, Some(PendingSave::Login { .. })) {
+            return false;
+        }
+        !self.login_busy || self.login.cancel()
     }
 
     fn resolve_login_stage(&mut self) -> bool {

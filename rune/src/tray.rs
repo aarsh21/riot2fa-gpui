@@ -2,8 +2,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use rune::{
-    App, AppHandle, CloseResponse, SvgRasterOptions, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec,
-    Tx,
+    App, AppHandle, CloseResponse, QuitResponse, SvgRasterOptions, Tray, TrayEvent, TrayIcon,
+    TrayItem, TraySpec, Tx,
 };
 
 use crate::ui;
@@ -35,6 +35,7 @@ pub fn attach(app: App<ui::State>) -> App<ui::State> {
     app.keep_running()
         .release_gpu_when_closed()
         .on_close_request(on_close_request)
+        .on_quit_request(on_quit_request)
         .on_visibility(on_visibility)
         .on_ready(move |_| {
             if attempted || tray.is_some() {
@@ -78,7 +79,7 @@ fn on_event(handle: &AppHandle<ui::State>, event: TrayEvent) {
             "show" => handle.open(),
             "hide" if HOST_SHOWN.load(Ordering::Acquire) => handle.hide(),
             "hide" => handle.show(),
-            "quit" => handle.quit(),
+            "quit" => handle.request_quit(),
             _ => {}
         },
         TrayEvent::HostChanged(shown) => {
@@ -94,11 +95,20 @@ fn on_event(handle: &AppHandle<ui::State>, event: TrayEvent) {
 fn on_close_request(state: &mut ui::State, tx: &mut Tx) -> CloseResponse {
     if HOST_SHOWN.load(Ordering::Acquire) {
         CloseResponse::Close
-    } else if state.is_linking() {
-        CloseResponse::Defer
     } else {
-        tx.quit();
+        if state.ready_to_quit() {
+            tx.quit();
+        }
         CloseResponse::Defer
+    }
+}
+
+fn on_quit_request(state: &mut ui::State, _tx: &mut Tx) -> QuitResponse {
+    if state.ready_to_quit() {
+        QuitResponse::Quit
+    } else {
+        show_main_window();
+        QuitResponse::Defer
     }
 }
 
@@ -133,6 +143,7 @@ fn tray_icon() -> TrayIcon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::login::{LoginProgress, LoginStage};
     use crate::ui::state::{Modal, State};
     use rune::Tx;
 
@@ -160,6 +171,24 @@ mod tests {
             on_close_request(&mut state, &mut Tx::default()),
             CloseResponse::Defer
         );
+    }
+
+    #[test]
+    fn quitting_waits_while_riot_is_turning_on_2fa() {
+        let mut state = State::with_accounts(Vec::new());
+        let quit = |state: &mut State| on_quit_request(state, &mut Tx::default());
+        assert_eq!(quit(&mut state), QuitResponse::Quit);
+
+        let linking = LoginProgress::new(Default::default());
+        state.show_login(linking.clone());
+        assert!(linking.advance(LoginStage::Linking));
+        assert_eq!(quit(&mut state), QuitResponse::Defer);
+
+        let signing_in = LoginProgress::new(Default::default());
+        state.show_login(signing_in.clone());
+        assert!(signing_in.advance(LoginStage::SigningIn));
+        assert_eq!(quit(&mut state), QuitResponse::Quit);
+        assert!(!signing_in.advance(LoginStage::Linking));
     }
 
     #[test]

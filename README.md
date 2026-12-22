@@ -22,8 +22,8 @@ repository and lives in the sole workspace package under [`rune/`](rune/README.m
     waits for Riot sign-in, checks that email-based 2FA is already enabled,
     enables Riot Mobile MFA, fetches the TOTP secret, verifies it when possible,
     and registers this PC as a push device. A checklist shows each step. You can
-    cancel until Riot starts turning on 2FA; after that, keep the app open until it
-    finishes, because it is receiving the new secret.
+    cancel until Riot starts turning on 2FA; after that the app stays open until the
+    new secret is saved, even if you choose Quit.
   - **Push login approvals** run a background Firebase Cloud Messaging listener
     using Riot's Android FCM sender. Sign-in attempts for accounts added with
     Riot login raise an Allow / Refuse prompt showing the account, time, and
