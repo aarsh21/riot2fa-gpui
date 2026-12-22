@@ -109,7 +109,8 @@ Requirements:
   and crates. `Cargo.lock` is committed at the repository root.
 - `protoc` and NASM plus a C toolchain for `fcm-push-listener`/`openssl`
   (see `.github/workflows`). On Windows OpenSSL is vendored and statically
-  linked.
+  linked, and `.cargo/config.toml` links the Visual C++ runtime statically so
+  the app starts on PCs without it.
 - Optional `RIOT2FA_FCM_API_KEY` environment variable or `.fcm_api_key` file at
   the repository root (gitignored) to bake Riot's Firebase API key into the
   binary at build time. Without it, push approval is unavailable.
