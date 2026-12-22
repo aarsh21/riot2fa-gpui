@@ -259,12 +259,11 @@ async fn sign_in(
 
     loop {
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        let cookies = match page.get_cookies().await {
-            Ok(cookies) => cookies,
-            Err(_) if browser.get_page(page.target_id().clone()).await.is_err() => {
-                return Ok(None);
-            }
-            Err(_) => continue,
+        if browser.get_page(page.target_id().clone()).await.is_err() {
+            return Ok(None);
+        }
+        let Ok(cookies) = browser.get_cookies().await else {
+            continue;
         };
         let acc = jar_for_host(&cookies, "account.riotgames.com");
         let auth = jar_for_host(&cookies, "auth.riotgames.com");
